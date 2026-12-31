@@ -43,8 +43,10 @@ mod tests {
         }
 
         // 2 files spanning 3 pieces (piece_length = 20_000, > 16384 so multi-block pieces too!)
-        let file1_data: Vec<u8> = (0..25_000u32).map(|i| (i % 251) as u8).collect();
-        let file2_data: Vec<u8> = (0..22_000u32).map(|i| ((i * 7) % 241) as u8).collect();
+        let file1_data: Vec<u8> =
+            (0..25_000u32).map(|i| (i % 251) as u8).collect();
+        let file2_data: Vec<u8> =
+            (0..22_000u32).map(|i| ((i * 7) % 241) as u8).collect();
         let mut full_data = Vec::new();
         full_data.extend_from_slice(&file1_data);
         full_data.extend_from_slice(&file2_data);
@@ -82,7 +84,9 @@ mod tests {
             .atomic();
 
         // Populate seeder's finalized files & state
-        for (entry, data) in seeder_layout.files().iter().zip([&file1_data, &file2_data]) {
+        for (entry, data) in
+            seeder_layout.files().iter().zip([&file1_data, &file2_data])
+        {
             fs::create_dir_all(entry.final_path.parent().unwrap())
                 .await
                 .unwrap();
@@ -105,10 +109,13 @@ mod tests {
         let leecher_info = NormalisedInfo::try_new(&raw_info, seeder_hash)
             .unwrap()
             .atomic();
-        let leecher_layout = FileLayout::build(leecher_dir.path(), &leecher_info)
-            .unwrap()
-            .atomic();
-        let leecher_state = Arc::new(Mutex::new(State::try_from(leecher_info.as_ref()).unwrap()));
+        let leecher_layout =
+            FileLayout::build(leecher_dir.path(), &leecher_info)
+                .unwrap()
+                .atomic();
+        let leecher_state = Arc::new(Mutex::new(
+            State::try_from(leecher_info.as_ref()).unwrap(),
+        ));
         let mut leecher_committer = Committer::new(
             leecher_state.clone(),
             seeder_hash,
@@ -150,12 +157,16 @@ mod tests {
         let leecher_tx = leecher_committer.sender();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let committer_handle = tokio::spawn(async move {
-            leecher_committer.run_with_shutdown(shutdown_rx).await.unwrap();
+            leecher_committer
+                .run_with_shutdown(shutdown_rx)
+                .await
+                .unwrap();
         });
 
-        let mut leecher_conn = Connection::connect(Peer::new(Ipv4Addr::LOCALHOST, addr.port()))
-            .await
-            .unwrap();
+        let mut leecher_conn =
+            Connection::connect(Peer::new(Ipv4Addr::LOCALHOST, addr.port()))
+                .await
+                .unwrap();
         leecher_conn
             .handshake(Handshake::new(&seeder_hash))
             .await
@@ -178,7 +189,10 @@ mod tests {
         timeout(Duration::from_secs(5), async {
             loop {
                 if leecher_state.lock().await.is_complete()
-                    && leecher_layout.files().iter().all(|f| f.final_path.exists())
+                    && leecher_layout
+                        .files()
+                        .iter()
+                        .all(|f| f.final_path.exists())
                 {
                     break;
                 }

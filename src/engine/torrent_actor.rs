@@ -16,17 +16,18 @@ use tracing::{debug, info, warn};
 use crate::{
     engine::{
         EngineConfig,
-        snapshot::{FileSnapshot, PeerSnapshot, PieceVisualState, TorrentSnapshot, TorrentStatus},
+        snapshot::{
+            FileSnapshot, PeerSnapshot, PieceVisualState, TorrentSnapshot,
+            TorrentStatus,
+        },
     },
     peer::{
         self, Connection, Handshake, Peer, PeerSession,
         choking::{ChokeCoordinator, PeerMetrics},
     },
     torrent::{
-        CommitEvent, CommitJob, Committer, FileLayout, Metadata, PiecePicker, State,
-        info::NormalisedInfo,
-        storage::finalize_layout,
-        verify_on_disk,
+        CommitEvent, CommitJob, Committer, FileLayout, Metadata, PiecePicker,
+        State, info::NormalisedInfo, storage::finalize_layout, verify_on_disk,
     },
     tracker::{self, AnnounceParams, TrackerEvent},
 };
@@ -166,7 +167,9 @@ impl TorrentActor {
 
     async fn run(mut self) {
         let any_on_disk = self.any_file_on_disk().await;
-        if self.config.recheck_on_start || (!self.loaded_from_disk && any_on_disk) {
+        if self.config.recheck_on_start
+            || (!self.loaded_from_disk && any_on_disk)
+        {
             self.run_recheck().await;
         }
 
@@ -248,7 +251,10 @@ impl TorrentActor {
                 true
             }
             Some(ActorCommand::Resume) => {
-                if matches!(self.status, TorrentStatus::Paused | TorrentStatus::Error(_)) {
+                if matches!(
+                    self.status,
+                    TorrentStatus::Paused | TorrentStatus::Error(_)
+                ) {
                     let complete = self.state.lock().await.is_complete();
                     if complete && self.config.no_seed {
                         self.status = TorrentStatus::Completed;
@@ -320,7 +326,10 @@ impl TorrentActor {
         }
     }
 
-    async fn handle_commit_event(&mut self, commit_ev: Result<CommitEvent, RecvError>) {
+    async fn handle_commit_event(
+        &mut self,
+        commit_ev: Result<CommitEvent, RecvError>,
+    ) {
         match commit_ev {
             Ok(CommitEvent::PieceCommit(idx)) => {
                 self.choker.broadcast_cancel(idx);
@@ -369,7 +378,9 @@ impl TorrentActor {
             if now >= self.next_announce_at {
                 self.announce_event(None).await;
             }
-            if self.status == TorrentStatus::Seeding && self.seed_ratio_reached() {
+            if self.status == TorrentStatus::Seeding
+                && self.seed_ratio_reached()
+            {
                 info!(info_hash = %self.info.info_hash, "seed ratio reached; stopping seeding");
                 self.stop_swarm(true).await;
                 self.status = TorrentStatus::Completed;
@@ -428,7 +439,8 @@ impl TorrentActor {
     async fn run_recheck(&self) {
         let result = {
             let mut guard = self.state.lock().await;
-            let res = verify_on_disk(&self.info, &self.layout, &mut guard).await;
+            let res =
+                verify_on_disk(&self.info, &self.layout, &mut guard).await;
             if res.is_ok() {
                 let _ = guard.save().await;
             }
@@ -445,7 +457,9 @@ impl TorrentActor {
                     total = summary.total_pieces,
                     "disk verification finished"
                 );
-                if complete && let Err(err) = finalize_layout(&self.layout).await {
+                if complete
+                    && let Err(err) = finalize_layout(&self.layout).await
+                {
                     warn!(info_hash = %self.info.info_hash, error = %err, "failed finalizing verified files");
                 }
             }
@@ -468,7 +482,8 @@ impl TorrentActor {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
             let handle = tokio::spawn(async move {
-                if let Err(err) = committer.run_with_shutdown(shutdown_rx).await {
+                if let Err(err) = committer.run_with_shutdown(shutdown_rx).await
+                {
                     warn!(error = %err, "committer stopped with error");
                 }
             });
@@ -533,9 +548,9 @@ impl TorrentActor {
 
         let left = {
             let state = self.state.lock().await;
-            let remaining_pieces = state
-                .num_pieces()
-                .saturating_sub(u32::try_from(state.completed_pieces()).unwrap_or(u32::MAX));
+            let remaining_pieces = state.num_pieces().saturating_sub(
+                u32::try_from(state.completed_pieces()).unwrap_or(u32::MAX),
+            );
             drop(state);
             u64::from(remaining_pieces)
                 .saturating_mul(u64::from(self.info.piece_length))
@@ -555,7 +570,9 @@ impl TorrentActor {
 
         match tracker::announce(&self.metadata, &params).await {
             Ok(resp) => {
-                let interval_secs = u64::from(resp.min_interval.unwrap_or(resp.interval)).max(60);
+                let interval_secs =
+                    u64::from(resp.min_interval.unwrap_or(resp.interval))
+                        .max(60);
                 self.announce_interval = Duration::from_secs(interval_secs);
                 self.next_announce_at = Instant::now() + self.announce_interval;
                 info!(
@@ -568,7 +585,10 @@ impl TorrentActor {
                     let addr = peer.socket_addr();
                     if !self.active_addrs.contains(&addr)
                         && !self.dialing_addrs.contains(&addr)
-                        && !self.candidate_peers.iter().any(|p| p.socket_addr() == addr)
+                        && !self
+                            .candidate_peers
+                            .iter()
+                            .any(|p| p.socket_addr() == addr)
                     {
                         self.candidate_peers.push_back(peer);
                     }
@@ -576,7 +596,8 @@ impl TorrentActor {
             }
             Err(err) => {
                 warn!(info_hash = %self.info.info_hash, error = %err, "tracker announce failed");
-                self.next_announce_at = Instant::now() + Duration::from_secs(60);
+                self.next_announce_at =
+                    Instant::now() + Duration::from_secs(60);
             }
         }
     }
@@ -585,7 +606,8 @@ impl TorrentActor {
         let now = Instant::now();
         self.cooldowns.retain(|_, until| *until > now);
 
-        while self.active_addrs.len() + self.dialing_addrs.len() < self.config.max_peers
+        while self.active_addrs.len() + self.dialing_addrs.len()
+            < self.config.max_peers
             && self.dialing_addrs.len() < MAX_CONCURRENT_DIALS
         {
             let Some(peer) = self.candidate_peers.pop_front() else {
@@ -629,12 +651,15 @@ impl TorrentActor {
             return;
         };
         let addr = conn.peer.socket_addr();
-        if self.active_addrs.contains(&addr) || self.active_addrs.len() >= self.config.max_peers {
+        if self.active_addrs.contains(&addr)
+            || self.active_addrs.len() >= self.config.max_peers
+        {
             return;
         }
         self.active_addrs.insert(addr);
 
-        let (session_id, metrics, cmd_rx) = self.choker.register(addr, conn.peer.id);
+        let (session_id, metrics, cmd_rx) =
+            self.choker.register(addr, conn.peer.id);
         let mut session = PeerSession::with_coordinator(
             conn,
             self.info.clone(),
@@ -723,9 +748,10 @@ impl TorrentActor {
 
             peers.push(PeerSnapshot {
                 addr: m.addr,
-                client: m
-                    .peer_id
-                    .map_or_else(|| "-unknown-".to_string(), |id| id.display_prefix()),
+                client: m.peer_id.map_or_else(
+                    || "-unknown-".to_string(),
+                    |id| id.display_prefix(),
+                ),
                 down_rate_bps: d_rate,
                 up_rate_bps: u_rate,
                 downloaded_bytes: d_bytes,
@@ -748,7 +774,8 @@ impl TorrentActor {
             name: info.name.clone(),
             total_length: info.total_length,
             num_pieces,
-            completed_pieces: u32::try_from(state.completed_pieces()).unwrap_or(num_pieces),
+            completed_pieces: u32::try_from(state.completed_pieces())
+                .unwrap_or(num_pieces),
             downloaded_bytes: base_down.saturating_add(active_down),
             uploaded_bytes: base_up.saturating_add(active_up),
             down_rate_bps,

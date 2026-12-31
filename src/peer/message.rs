@@ -37,7 +37,9 @@ impl Debug for Message {
             Self::KeepAlive => f.write_str("KeepAlive"),
             Self::Choke => f.write_str("Choke"),
             Self::Unchoke => f.write_str("Unchoke"),
-            Self::Bitfield(b) => f.debug_tuple("Bitfield").field(&b.len()).finish(),
+            Self::Bitfield(b) => {
+                f.debug_tuple("Bitfield").field(&b.len()).finish()
+            }
             Self::Interested => f.write_str("Interested"),
             Self::Have(x) => f.debug_tuple("Have").field(x).finish(),
             Self::NotInterested => f.write_str("NotInterested"),
@@ -120,18 +122,29 @@ impl Message {
             }
             4 => Self::decode_have(&payload),
             5 => Self::decode_bitfield(payload),
-            6 => Self::decode_triple(&payload).map(|(index, offset, length)| Self::Request {
-                index,
-                offset,
-                length,
-            }),
+            6 => {
+                Self::decode_triple(&payload).map(|(index, offset, length)| {
+                    Self::Request {
+                        index,
+                        offset,
+                        length,
+                    }
+                })
+            }
             7 => Self::decode_piece(&payload),
-            8 => Self::decode_triple(&payload).map(|(index, offset, length)| Self::Cancel {
-                index,
-                offset,
-                length,
-            }),
-            x => Err(Error::new(ErrorKind::InvalidData, format!("Invalid Id: {x}"))),
+            8 => {
+                Self::decode_triple(&payload).map(|(index, offset, length)| {
+                    Self::Cancel {
+                        index,
+                        offset,
+                        length,
+                    }
+                })
+            }
+            x => Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("Invalid Id: {x}"),
+            )),
         }
     }
 
@@ -160,15 +173,21 @@ impl Message {
         let a: [u8; 4] = payload
             .get(0..4)
             .and_then(|s| s.try_into().ok())
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid triple index"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorKind::InvalidData, "Invalid triple index")
+            })?;
         let b: [u8; 4] = payload
             .get(4..8)
             .and_then(|s| s.try_into().ok())
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid triple offset"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorKind::InvalidData, "Invalid triple offset")
+            })?;
         let c: [u8; 4] = payload
             .get(8..12)
             .and_then(|s| s.try_into().ok())
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid triple length"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorKind::InvalidData, "Invalid triple length")
+            })?;
         Ok((
             u32::from_be_bytes(a),
             u32::from_be_bytes(b),
@@ -183,11 +202,15 @@ impl Message {
         let index_bytes: [u8; 4] = payload
             .get(0..4)
             .and_then(|s| s.try_into().ok())
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid Piece index"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorKind::InvalidData, "Invalid Piece index")
+            })?;
         let offset_bytes: [u8; 4] = payload
             .get(4..8)
             .and_then(|s| s.try_into().ok())
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid Piece offset"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorKind::InvalidData, "Invalid Piece offset")
+            })?;
         let index = u32::from_be_bytes(index_bytes);
         let offset = u32::from_be_bytes(offset_bytes);
         let data = payload.slice(8..);
@@ -229,7 +252,8 @@ impl Message {
                 bytes.put_u32(*x);
             }
             Self::Bitfield(bitfield) => {
-                let msg_len = u32::try_from(bitfield.len().saturating_add(1)).unwrap_or(u32::MAX);
+                let msg_len = u32::try_from(bitfield.len().saturating_add(1))
+                    .unwrap_or(u32::MAX);
                 bytes.put_u32(msg_len);
                 bytes.put_u8(5);
                 bytes.put_slice(bitfield);
@@ -250,7 +274,8 @@ impl Message {
                 offset,
                 data,
             } => {
-                let msg_len = u32::try_from(data.len().saturating_add(9)).unwrap_or(u32::MAX);
+                let msg_len = u32::try_from(data.len().saturating_add(9))
+                    .unwrap_or(u32::MAX);
                 bytes.put_u32(msg_len);
                 bytes.put_u8(7);
                 bytes.put_u32(*index);
@@ -275,7 +300,10 @@ impl Message {
     const fn encode_length(&self) -> usize {
         match self {
             Self::KeepAlive => 4,
-            Self::Choke | Self::Unchoke | Self::Interested | Self::NotInterested => 5,
+            Self::Choke
+            | Self::Unchoke
+            | Self::Interested
+            | Self::NotInterested => 5,
             Self::Have(_) => 9,
             Self::Bitfield(bitfield) => 5 + bitfield.len(),
             Self::Request { .. } | Self::Cancel { .. } => 17,
@@ -322,7 +350,8 @@ mod test {
 
     #[test]
     fn decoding_and_encoding_request_and_cancel() {
-        let req_payload: Bytes = [0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 64, 0].as_slice().into();
+        let req_payload: Bytes =
+            [0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 64, 0].as_slice().into();
         let req = Message::decode(6, req_payload).unwrap();
         assert_eq!(
             req,
@@ -370,7 +399,8 @@ mod test {
             offset: 4,
             length: 16384,
         };
-        let expected_bytes = [0, 0, 0, 13, 6, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 64, 0];
+        let expected_bytes =
+            [0, 0, 0, 13, 6, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 64, 0];
 
         assert_eq!(expected_bytes, message.encode().as_ref());
     }
@@ -387,7 +417,12 @@ mod test {
     #[test]
     fn encoding_message_with_piece() {
         let piece: Bytes = [
-            0b1010_0011, 0b1010_0000, 0b1010_0011, 0b1010_0000, 0b1010_0011, 0b1010_0000,
+            0b1010_0011,
+            0b1010_0000,
+            0b1010_0011,
+            0b1010_0000,
+            0b1010_0011,
+            0b1010_0000,
         ]
         .as_ref()
         .into();

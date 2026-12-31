@@ -12,7 +12,9 @@ use qbit::{
 use ratatui::{DefaultTerminal, widgets::Widget};
 use tokio::{io, signal, time::MissedTickBehavior};
 use tracing::{error, info, warn};
-use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{
+    EnvFilter, layer::SubscriberExt, util::SubscriberInitExt,
+};
 
 use crate::ui::{
     app::{App, UiAction, format_bytes, format_rate},
@@ -55,7 +57,8 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn init_headless_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::registry()
         .with(filter)
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
@@ -63,7 +66,8 @@ fn init_headless_tracing() {
 }
 
 fn init_tui_tracing(buffer: LogBuffer) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = tracing_subscriber::registry()
         .with(filter)
         .with(TuiLogLayer::new(buffer))

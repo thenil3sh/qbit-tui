@@ -77,20 +77,24 @@ impl TorrentSnapshot {
         if self.num_pieces == 0 {
             return 0.0;
         }
-        (f64::from(self.completed_pieces) / f64::from(self.num_pieces)).clamp(0.0, 1.0)
+        (f64::from(self.completed_pieces) / f64::from(self.num_pieces))
+            .clamp(0.0, 1.0)
     }
 
     #[must_use]
     pub fn eta_seconds(&self) -> Option<u64> {
-        if self.status != TorrentStatus::Downloading || self.down_rate_bps == 0 {
+        if self.status != TorrentStatus::Downloading || self.down_rate_bps == 0
+        {
             return None;
         }
-        let remaining_pieces = self.num_pieces.saturating_sub(self.completed_pieces);
+        let remaining_pieces =
+            self.num_pieces.saturating_sub(self.completed_pieces);
         if remaining_pieces == 0 || self.num_pieces == 0 {
             return Some(0);
         }
         let avg_piece_bytes = self.total_length / u64::from(self.num_pieces);
-        let remaining_bytes = avg_piece_bytes.saturating_mul(u64::from(remaining_pieces));
+        let remaining_bytes =
+            avg_piece_bytes.saturating_mul(u64::from(remaining_pieces));
         Some(remaining_bytes / self.down_rate_bps)
     }
 }

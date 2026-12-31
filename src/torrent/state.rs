@@ -1,10 +1,4 @@
-use std::{
-    collections::HashSet,
-    ffi::OsString,
-    io,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::HashSet, ffi::OsString, io, path::PathBuf, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -53,7 +47,9 @@ impl State {
     ///
     /// # Errors
     /// Returns [`torrent::Error`] if state construction fails.
-    pub async fn load_or_new_for_info(info: &NormalisedInfo) -> torrent::Result<Self> {
+    pub async fn load_or_new_for_info(
+        info: &NormalisedInfo,
+    ) -> torrent::Result<Self> {
         let (state, _) = Self::load_status_for_info(info).await?;
         Ok(state)
     }
@@ -62,7 +58,9 @@ impl State {
     ///
     /// # Errors
     /// Returns [`torrent::Error`] if state construction fails.
-    pub async fn load_status_for_info(info: &NormalisedInfo) -> torrent::Result<(Self, bool)> {
+    pub async fn load_status_for_info(
+        info: &NormalisedInfo,
+    ) -> torrent::Result<(Self, bool)> {
         match Self::try_load_by_hash(&info.info_hash, info.num_pieces()).await {
             Ok(state) => Ok((state, true)),
             Err(err) => {
@@ -72,12 +70,18 @@ impl State {
         }
     }
 
-    async fn try_load_by_hash(info_hash: &InfoHash, expected_pieces: u32) -> io::Result<Self> {
+    async fn try_load_by_hash(
+        info_hash: &InfoHash,
+        expected_pieces: u32,
+    ) -> io::Result<Self> {
         let path = Self::path(info_hash).await?;
         let mut file = File::open(path).await?;
         let mut state = Self::from_file(&mut file).await?;
         let expected_len = usize::try_from(expected_pieces).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "piece count exceeds usize")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "piece count exceeds usize",
+            )
         })?;
         if state.info_hash != *info_hash
             || state.num_pieces != expected_pieces
@@ -140,7 +144,12 @@ impl State {
         let base = dirs::state_dir()
             .or_else(dirs::data_local_dir)
             .or_else(dirs::data_dir)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "state directory not found"))?;
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "state directory not found",
+                )
+            })?;
         let dir = base.join("qbit").join(info_hash.to_string());
 
         create_dir_all(&dir).await?;
@@ -179,7 +188,10 @@ impl State {
     ///
     /// # Errors
     /// Returns [`peer::bitfield::Error::IndexOutOfBound`] if `index >= self.num_pieces()`.
-    pub fn mark_piece_complete(&mut self, index: u32) -> peer::bitfield::Result<()> {
+    pub fn mark_piece_complete(
+        &mut self,
+        index: u32,
+    ) -> peer::bitfield::Result<()> {
         let was_complete = self.bit_field.update(index)?;
         self.in_flight.remove(&index);
         self.pending_commit.remove(&index);
@@ -239,8 +251,9 @@ impl TryFrom<&NormalisedInfo> for State {
 
     fn try_from(info: &NormalisedInfo) -> Result<Self, Self::Error> {
         let num_pieces = info.num_pieces();
-        let len = usize::try_from(num_pieces)
-            .map_err(|_| torrent::Error::InvalidTorrent("piece count exceeds usize"))?;
+        let len = usize::try_from(num_pieces).map_err(|_| {
+            torrent::Error::InvalidTorrent("piece count exceeds usize")
+        })?;
         Ok(Self {
             downloaded: 0,
             bit_field: Bitfield::new(len),
@@ -268,7 +281,10 @@ impl TryFrom<&[u8]> for State {
         let state: Self = ciborium::from_reader(value)
             .map_err(|x| io::Error::new(io::ErrorKind::InvalidData, x))?;
         let expected = usize::try_from(state.num_pieces).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "num_pieces exceeds usize")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "num_pieces exceeds usize",
+            )
         })?;
         if state.bit_field.len() != expected {
             return Err(io::Error::new(
@@ -434,7 +450,8 @@ mod tests {
 
     #[test]
     fn is_complete_works_on_full_bytes() {
-        let bf = Bitfield::from_bytes_checked([0b1111_1111, 0b1111_1111], 16).unwrap();
+        let bf = Bitfield::from_bytes_checked([0b1111_1111, 0b1111_1111], 16)
+            .unwrap();
         let state = State {
             bit_field: bf,
             num_pieces: 16,
@@ -446,7 +463,8 @@ mod tests {
 
     #[test]
     fn is_complete_works_on_partially_filled_bitfield() {
-        let bf = Bitfield::from_bytes_checked([0b1111_0111, 0b1111_1010], 13).unwrap();
+        let bf = Bitfield::from_bytes_checked([0b1111_0111, 0b1111_1010], 13)
+            .unwrap();
         let state = State {
             bit_field: bf,
             num_pieces: 13,
@@ -458,7 +476,8 @@ mod tests {
 
     #[test]
     fn is_complete_works_with_marker_helper() {
-        let bf = Bitfield::from_bytes_checked([0b1111_0111, 0b1110_0000], 13).unwrap();
+        let bf = Bitfield::from_bytes_checked([0b1111_0111, 0b1110_0000], 13)
+            .unwrap();
         let mut state = State {
             bit_field: bf,
             num_pieces: 13,

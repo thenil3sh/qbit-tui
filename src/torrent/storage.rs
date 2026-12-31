@@ -43,8 +43,9 @@ pub async fn read_block(
         ));
     }
 
-    let total_len = usize::try_from(length)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "block length overflow"))?;
+    let total_len = usize::try_from(length).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "block length overflow")
+    })?;
     let mut buffer = BytesMut::zeroed(total_len);
 
     if total_len == 0 {
@@ -54,10 +55,13 @@ pub async fn read_block(
     let abs_start = u64::from(index)
         .checked_mul(u64::from(info.piece_length))
         .and_then(|base| base.checked_add(u64::from(offset)))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "byte offset overflow"))?;
-    let abs_end = abs_start
-        .checked_add(u64::from(length))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "byte end overflow"))?;
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "byte offset overflow")
+        })?;
+    let abs_end =
+        abs_start.checked_add(u64::from(length)).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "byte end overflow")
+        })?;
 
     for file in layout.files() {
         let file_start = file.offset;
@@ -71,12 +75,20 @@ pub async fn read_block(
         }
 
         let file_offset = read_start - file_start;
-        let buf_offset = usize::try_from(read_start - abs_start).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "buffer offset overflow")
-        })?;
-        let chunk_len = usize::try_from(read_end - read_start).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "chunk length overflow")
-        })?;
+        let buf_offset =
+            usize::try_from(read_start - abs_start).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "buffer offset overflow",
+                )
+            })?;
+        let chunk_len =
+            usize::try_from(read_end - read_start).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "chunk length overflow",
+                )
+            })?;
 
         let path = if fs::try_exists(&file.final_path).await.unwrap_or(false) {
             &file.final_path
@@ -87,9 +99,14 @@ pub async fn read_block(
         let mut f = fs::OpenOptions::new().read(true).open(path).await?;
         f.seek(SeekFrom::Start(file_offset)).await?;
 
-        let dst = buffer.get_mut(buf_offset..buf_offset + chunk_len).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "destination slice out of bounds")
-        })?;
+        let dst = buffer
+            .get_mut(buf_offset..buf_offset + chunk_len)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "destination slice out of bounds",
+                )
+            })?;
         f.read_exact(dst).await?;
     }
 
@@ -146,7 +163,8 @@ mod tests {
                 ],
             },
         };
-        let info = NormalisedInfo::try_new(&raw_info, InfoHash::default()).unwrap();
+        let info =
+            NormalisedInfo::try_new(&raw_info, InfoHash::default()).unwrap();
         let layout = FileLayout::build(temp.path(), &info).unwrap();
 
         fs::create_dir_all(layout.files()[0].final_path.parent().unwrap())

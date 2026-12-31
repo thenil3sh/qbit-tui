@@ -13,7 +13,8 @@ pub struct EngineConfig {
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        let output_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
+        let output_dir =
+            dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
         Self {
             output_dir,
             listen_port: 6881,

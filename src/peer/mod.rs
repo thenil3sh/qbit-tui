@@ -14,9 +14,9 @@ pub use handshake::Handshake;
 pub use id::PEER_ID as ID;
 pub use message::*;
 use serde::Deserialize;
-pub use session::Session as PeerSession;
 pub(crate) use session::Error as SessionError;
 pub(crate) use session::Piece;
+pub use session::Session as PeerSession;
 
 use crate::peer::id::Id;
 

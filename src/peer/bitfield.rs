@@ -16,7 +16,10 @@ struct SerdeBitfield {
 }
 
 impl Serialize for Bitfield {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    fn serialize<S>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
@@ -34,7 +37,8 @@ impl<'de> Deserialize<'de> for Bitfield {
         D: Deserializer<'de>,
     {
         let helper = SerdeBitfield::deserialize(deserializer)?;
-        Self::from_bytes_checked(&helper.bytes, helper.len).map_err(serde::de::Error::custom)
+        Self::from_bytes_checked(&helper.bytes, helper.len)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -56,7 +60,10 @@ impl Bitfield {
     ///
     /// # Errors
     /// Returns [`Error::InvalidLength`] if `bytes.as_ref().len() != total_pieces.div_ceil(8)`.
-    pub fn from_bytes_checked(bytes: impl AsRef<[u8]>, total_pieces: usize) -> Result<Self> {
+    pub fn from_bytes_checked(
+        bytes: impl AsRef<[u8]>,
+        total_pieces: usize,
+    ) -> Result<Self> {
         let bytes = bytes.as_ref();
         let expected = total_pieces.div_ceil(8);
         if bytes.len() != expected {
@@ -106,7 +113,8 @@ impl Bitfield {
     /// # Errors
     /// Returns [`Error::IndexOutOfBound`] if `index as usize >= self.len()`.
     pub fn update(&mut self, index: u32) -> Result<bool> {
-        let piece = usize::try_from(index).map_err(|_| Error::IndexOutOfBound)?;
+        let piece =
+            usize::try_from(index).map_err(|_| Error::IndexOutOfBound)?;
         if piece >= self.len {
             return Err(Error::IndexOutOfBound);
         }
@@ -134,7 +142,10 @@ impl Bitfield {
         let to_shift = index % 8;
         let cmp_byte = 128u8 >> to_shift;
 
-        let byte = self.bitfield.get(byte_index).ok_or(Error::IndexOutOfBound)?;
+        let byte = self
+            .bitfield
+            .get(byte_index)
+            .ok_or(Error::IndexOutOfBound)?;
         Ok((*byte & cmp_byte) != 0)
     }
 
@@ -170,7 +181,10 @@ impl Bitfield {
     }
 
     /// Iterates over all piece indices present in `self` that are unset in `other`.
-    pub fn iter_missing_for<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = u32> + 'a {
+    pub fn iter_missing_for<'a>(
+        &'a self,
+        other: &'a Self,
+    ) -> impl Iterator<Item = u32> + 'a {
         let len = self.len.min(other.len);
         self.bitfield
             .iter()
@@ -196,20 +210,23 @@ impl Bitfield {
     /// Iterates over all piece indices currently set in `self`.
     pub fn iter_set(&self) -> impl Iterator<Item = u32> + '_ {
         let len = self.len;
-        self.bitfield.iter().enumerate().flat_map(move |(byte_idx, byte)| {
-            (0..8usize).filter_map(move |bit| {
-                let mask = 1u8 << (7 - bit);
-                if (*byte & mask) == 0 {
-                    return None;
-                }
-                let piece = byte_idx * 8 + bit;
-                if piece < len {
-                    u32::try_from(piece).ok()
-                } else {
-                    None
-                }
+        self.bitfield
+            .iter()
+            .enumerate()
+            .flat_map(move |(byte_idx, byte)| {
+                (0..8usize).filter_map(move |bit| {
+                    let mask = 1u8 << (7 - bit);
+                    if (*byte & mask) == 0 {
+                        return None;
+                    }
+                    let piece = byte_idx * 8 + bit;
+                    if piece < len {
+                        u32::try_from(piece).ok()
+                    } else {
+                        None
+                    }
+                })
             })
-        })
     }
 
     /// Returns `true` if no pieces are marked in this bitfield.

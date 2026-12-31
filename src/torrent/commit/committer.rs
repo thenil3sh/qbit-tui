@@ -1,9 +1,4 @@
-use std::{
-    io::SeekFrom,
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{io::SeekFrom, path::Path, sync::Arc, time::Duration};
 
 use tokio::{
     fs,
@@ -242,7 +237,10 @@ impl Committer {
         {
             let state = self.state.lock().await;
             if state.have_piece(job.index) {
-                debug!(index = job.index, "skipping duplicate commit for completed piece");
+                debug!(
+                    index = job.index,
+                    "skipping duplicate commit for completed piece"
+                );
                 return Ok(());
             }
         }

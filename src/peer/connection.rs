@@ -63,12 +63,22 @@ impl Connection {
     pub async fn handshake(&mut self, handshake: Handshake) -> io::Result<()> {
         timeout(IO_TIMEOUT, self.stream.write_all(handshake.bytes()))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake write timed out"))??;
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "handshake write timed out",
+                )
+            })??;
 
         let mut response_buffer = [0u8; 68];
         timeout(IO_TIMEOUT, self.stream.read_exact(&mut response_buffer))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake read timed out"))??;
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "handshake read timed out",
+                )
+            })??;
 
         let remote_peer_id = handshake.validate_response(&response_buffer)?;
         self.peer.id = Some(Id::from(remote_peer_id));
@@ -79,12 +89,17 @@ impl Connection {
     ///
     /// # Errors
     /// Returns [`io::Error`] on network failure, timeout, or malformed protocol header.
-    pub async fn read_inbound_handshake(&mut self) -> io::Result<(InfoHash, [u8; 20])> {
+    pub async fn read_inbound_handshake(
+        &mut self,
+    ) -> io::Result<(InfoHash, [u8; 20])> {
         let mut buffer = [0u8; 68];
         timeout(Duration::from_secs(15), self.stream.read_exact(&mut buffer))
             .await
             .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "inbound handshake timed out")
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "inbound handshake timed out",
+                )
             })??;
         let (info_hash, remote_id) = Handshake::parse(&buffer)?;
         self.peer.id = Some(Id::from(remote_id));
@@ -95,12 +110,21 @@ impl Connection {
     ///
     /// # Errors
     /// Returns [`io::Error`] on network failure or timeout.
-    pub async fn send_handshake(&mut self, handshake: &Handshake) -> io::Result<()> {
-        timeout(Duration::from_secs(15), self.stream.write_all(handshake.bytes()))
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "inbound handshake write timed out")
-            })??;
+    pub async fn send_handshake(
+        &mut self,
+        handshake: &Handshake,
+    ) -> io::Result<()> {
+        timeout(
+            Duration::from_secs(15),
+            self.stream.write_all(handshake.bytes()),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "inbound handshake write timed out",
+            )
+        })??;
         Ok(())
     }
 
@@ -121,9 +145,15 @@ impl Connection {
             if self.read_buf.capacity() - self.read_buf.len() < 4096 {
                 self.read_buf.reserve(8192);
             }
-            let n = timeout(IO_TIMEOUT, self.stream.read_buf(&mut self.read_buf))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "message read timed out"))??;
+            let n =
+                timeout(IO_TIMEOUT, self.stream.read_buf(&mut self.read_buf))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "message read timed out",
+                        )
+                    })??;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -137,9 +167,9 @@ impl Connection {
         let Some(prefix) = self.read_buf.get(0..4) else {
             return Ok(None);
         };
-        let len_arr: [u8; 4] = prefix
-            .try_into()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid frame prefix"))?;
+        let len_arr: [u8; 4] = prefix.try_into().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid frame prefix")
+        })?;
         let length = u32::from_be_bytes(len_arr);
 
         if length == 0 {
@@ -149,26 +179,34 @@ impl Connection {
         if length > MAX_FRAME_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("peer frame length {length} exceeds maximum {MAX_FRAME_LEN}"),
+                format!(
+                    "peer frame length {length} exceeds maximum {MAX_FRAME_LEN}"
+                ),
             ));
         }
 
-        let payload_total = usize::try_from(length)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid frame length"))?;
-        let total_frame_bytes = 4usize
-            .checked_add(payload_total)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length overflow"))?;
+        let payload_total = usize::try_from(length).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid frame length")
+        })?;
+        let total_frame_bytes =
+            4usize.checked_add(payload_total).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "frame length overflow",
+                )
+            })?;
 
         if self.read_buf.len() < total_frame_bytes {
-            self.read_buf.reserve(total_frame_bytes - self.read_buf.len());
+            self.read_buf
+                .reserve(total_frame_bytes - self.read_buf.len());
             return Ok(None);
         }
 
         let mut frame = self.read_buf.split_to(total_frame_bytes).freeze();
         let _ = frame.split_to(4);
-        let id = *frame
-            .first()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing message id"))?;
+        let id = *frame.first().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing message id")
+        })?;
         let payload = frame.slice(1..);
         Message::decode(id, payload).map(Some)
     }
@@ -177,11 +215,19 @@ impl Connection {
     ///
     /// # Errors
     /// Returns [`session::Error`] if writing or timing out fails.
-    pub(crate) async fn send(&mut self, message: Message) -> session::Result<()> {
+    pub(crate) async fn send(
+        &mut self,
+        message: Message,
+    ) -> session::Result<()> {
         let encoded = message.encode();
         timeout(IO_TIMEOUT, self.stream.write_all(&encoded))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "message write timed out"))??;
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "message write timed out",
+                )
+            })??;
         trace!(peer = %self.peer.ip, ?message, "sent peer message");
         Ok(())
     }
@@ -189,8 +235,8 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
     use bytes::Bytes;
+    use std::net::Ipv4Addr;
     use tokio::net::TcpListener;
 
     use super::*;

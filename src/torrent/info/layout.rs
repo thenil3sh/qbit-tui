@@ -58,7 +58,10 @@ impl FileLayout {
     /// # Errors
     /// Returns [`Error::InvalidPath`] if the torrent `name` or any file `path` segment
     /// attempts traversal (`..`), contains path separators, or is empty.
-    pub fn build(output_dir: &Path, info: &NormalisedInfo) -> torrent::Result<Self> {
+    pub fn build(
+        output_dir: &Path,
+        info: &NormalisedInfo,
+    ) -> torrent::Result<Self> {
         let root_name = sanitize_component(&info.name)?;
         let mut entries = Vec::new();
         let mut offset = 0u64;
@@ -78,7 +81,9 @@ impl FileLayout {
                 let torrent_root = output_dir.join(root_name);
                 for f in files {
                     if f.path.is_empty() {
-                        return Err(Error::InvalidPath("<empty file path>".to_string()));
+                        return Err(Error::InvalidPath(
+                            "<empty file path>".to_string(),
+                        ));
                     }
                     let mut final_path = torrent_root.clone();
                     for segment in &f.path {
@@ -92,9 +97,11 @@ impl FileLayout {
                         length: f.length,
                         offset,
                     });
-                    offset = offset
-                        .checked_add(f.length)
-                        .ok_or(Error::InvalidTorrent("file layout offset overflows u64"))?;
+                    offset = offset.checked_add(f.length).ok_or(
+                        Error::InvalidTorrent(
+                            "file layout offset overflows u64",
+                        ),
+                    )?;
                 }
             }
         }
@@ -138,7 +145,8 @@ mod tests {
             pieces: ByteBuf::from(vec![0u8; 20]),
             file_mode: FileMode::Single { length: 16384 },
         };
-        let norm = NormalisedInfo::try_new(&bad_info, InfoHash::default()).unwrap();
+        let norm =
+            NormalisedInfo::try_new(&bad_info, InfoHash::default()).unwrap();
         assert!(FileLayout::build(Path::new("/tmp/out"), &norm).is_err());
 
         let bad_multi = Info {
@@ -148,11 +156,16 @@ mod tests {
             file_mode: FileMode::Multiple {
                 files: vec![InfoFile {
                     length: 16384,
-                    path: vec!["sub".to_string(), "..".to_string(), "pwn".to_string()],
+                    path: vec![
+                        "sub".to_string(),
+                        "..".to_string(),
+                        "pwn".to_string(),
+                    ],
                 }],
             },
         };
-        let norm_multi = NormalisedInfo::try_new(&bad_multi, InfoHash::default()).unwrap();
+        let norm_multi =
+            NormalisedInfo::try_new(&bad_multi, InfoHash::default()).unwrap();
         assert!(FileLayout::build(Path::new("/tmp/out"), &norm_multi).is_err());
     }
 

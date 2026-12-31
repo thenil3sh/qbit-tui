@@ -24,7 +24,9 @@ impl TryFrom<&[u8]> for Response {
         let obj = decoder
             .next_object()
             .map_err(|e| Error::Bencode(e.to_string()))?
-            .ok_or_else(|| Error::Bencode("empty tracker response".to_string()))?;
+            .ok_or_else(|| {
+                Error::Bencode("empty tracker response".to_string())
+            })?;
 
         let Object::Dict(mut dict) = obj else {
             return Err(Error::Bencode(
@@ -46,7 +48,8 @@ impl TryFrom<&[u8]> for Response {
             match key {
                 b"failure reason" => {
                     if let Object::Bytes(b) = val {
-                        failure_reason = Some(String::from_utf8_lossy(b).into_owned());
+                        failure_reason =
+                            Some(String::from_utf8_lossy(b).into_owned());
                     }
                 }
                 b"interval" => {
@@ -78,7 +81,8 @@ impl TryFrom<&[u8]> for Response {
                     }
                     _ => {
                         return Err(Error::Bencode(
-                            "unexpected type for tracker peers field".to_string(),
+                            "unexpected type for tracker peers field"
+                                .to_string(),
                         ));
                     }
                 },
@@ -149,7 +153,9 @@ fn parse_compact_peers(raw: &[u8]) -> Result<Vec<Peer>> {
     Ok(peers)
 }
 
-fn parse_dict_peers(mut list: bendy::decoding::ListDecoder<'_, '_>) -> Result<Vec<Peer>> {
+fn parse_dict_peers(
+    mut list: bendy::decoding::ListDecoder<'_, '_>,
+) -> Result<Vec<Peer>> {
     let mut peers = Vec::new();
     while let Some(item) = list
         .next_object()

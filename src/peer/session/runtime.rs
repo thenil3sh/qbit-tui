@@ -4,8 +4,7 @@ use tokio::{sync::broadcast::error::RecvError, time::MissedTickBehavior};
 
 use crate::peer::{
     Message, PeerSession as Session, Piece, SessionError as Error,
-    choking::SessionCommand,
-    session,
+    choking::SessionCommand, session,
 };
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(90);
@@ -123,10 +122,7 @@ impl Session {
             self.state.lock().await.remove_in_flight(piece.index());
         }
         self.current_piece_endgame = false;
-        self.picker
-            .lock()
-            .await
-            .on_peer_disconnect(&self.bit_field);
+        self.picker.lock().await.on_peer_disconnect(&self.bit_field);
     }
 
     /// Reconciles interest state, reserves a piece when unchoked, and pipelines requests.
@@ -152,7 +148,8 @@ impl Session {
         }
 
         if self.current_piece.is_none()
-            && let Some((index, is_endgame)) = self.reserve_interesting_piece().await
+            && let Some((index, is_endgame)) =
+                self.reserve_interesting_piece().await
             && let Some(piece_len) = self.torrent_info.piece_len(index)
         {
             self.current_piece = Some(Piece::new(index, piece_len));

@@ -1,20 +1,14 @@
 use qbit::{torrent::Metadata, tracker};
 
 #[tokio::main]
-async fn main() {
-    let torrent = Metadata::from_file("test/debian.torrent").unwrap();
-
+async fn main() -> anyhow::Result<()> {
+    let torrent = Metadata::from_file("test/debian.torrent")?;
     let url = tracker::get_url(&torrent);
-
-    let response = reqwest::get(url)
-        .await
-        .expect("Failed to send request")
-        .bytes()
-        .await
-        .expect("Failed to get message body");
+    let response = tracker::fetch_tracker_bytes(&url).await?;
 
     println!("{}", String::from_utf8_lossy(&response));
 
-    let resp = tracker::Response::try_from(response.as_ref()).unwrap();
+    let resp = tracker::Response::try_from(response.as_ref())?;
     println!("{resp:?}");
+    Ok(())
 }

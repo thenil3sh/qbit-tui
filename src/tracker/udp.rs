@@ -1,7 +1,4 @@
-use std::{
-    net::Ipv4Addr,
-    time::Duration,
-};
+use std::{net::Ipv4Addr, time::Duration};
 
 use rand::RngCore;
 use tokio::{
@@ -32,24 +29,28 @@ fn parse_udp_authority(url: &str) -> Result<&str> {
 }
 
 fn read_u32_be(slice: &[u8], offset: usize) -> Result<u32> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| Error::UdpProtocol("UDP response offset overflow".to_string()))?;
+    let end = offset.checked_add(4).ok_or_else(|| {
+        Error::UdpProtocol("UDP response offset overflow".to_string())
+    })?;
     let arr: [u8; 4] = slice
         .get(offset..end)
         .and_then(|s| s.try_into().ok())
-        .ok_or_else(|| Error::UdpProtocol("short UDP response".to_string()))?;
+        .ok_or_else(|| {
+        Error::UdpProtocol("short UDP response".to_string())
+    })?;
     Ok(u32::from_be_bytes(arr))
 }
 
 fn read_u64_be(slice: &[u8], offset: usize) -> Result<u64> {
-    let end = offset
-        .checked_add(8)
-        .ok_or_else(|| Error::UdpProtocol("UDP response offset overflow".to_string()))?;
+    let end = offset.checked_add(8).ok_or_else(|| {
+        Error::UdpProtocol("UDP response offset overflow".to_string())
+    })?;
     let arr: [u8; 8] = slice
         .get(offset..end)
         .and_then(|s| s.try_into().ok())
-        .ok_or_else(|| Error::UdpProtocol("short UDP response".to_string()))?;
+        .ok_or_else(|| {
+        Error::UdpProtocol("short UDP response".to_string())
+    })?;
     Ok(u64::from_be_bytes(arr))
 }
 
@@ -58,7 +59,10 @@ fn read_u64_be(slice: &[u8], offset: usize) -> Result<u64> {
 /// # Errors
 /// Returns [`Error`] on DNS resolution failure, socket I/O error, timeout,
 /// or malformed tracker response.
-pub async fn announce_udp(url: &str, params: &AnnounceParams) -> Result<Response> {
+pub async fn announce_udp(
+    url: &str,
+    params: &AnnounceParams,
+) -> Result<Response> {
     announce_udp_with_backoff(url, params, Duration::from_secs(15), 2).await
 }
 
@@ -72,13 +76,17 @@ pub(crate) async fn announce_udp_with_backoff(
     let target_addr = lookup_host(authority)
         .await?
         .find(std::net::SocketAddr::is_ipv4)
-        .ok_or_else(|| Error::InvalidUrl(format!("no IPv4 address for {authority}")))?;
+        .ok_or_else(|| {
+            Error::InvalidUrl(format!("no IPv4 address for {authority}"))
+        })?;
 
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
     socket.connect(target_addr).await?;
 
-    let connection_id = connect_phase(&socket, base_timeout, max_retries).await?;
-    announce_phase(&socket, connection_id, params, base_timeout, max_retries).await
+    let connection_id =
+        connect_phase(&socket, base_timeout, max_retries).await?;
+    announce_phase(&socket, connection_id, params, base_timeout, max_retries)
+        .await
 }
 
 async fn connect_phase(
@@ -101,7 +109,9 @@ async fn connect_phase(
             Ok(Ok(len)) => {
                 let packet = resp.get(..len).unwrap_or_default();
                 if packet.len() < 8 {
-                    return Err(Error::UdpProtocol("short UDP connect response".to_string()));
+                    return Err(Error::UdpProtocol(
+                        "short UDP connect response".to_string(),
+                    ));
                 }
                 let action = read_u32_be(packet, 0)?;
                 let resp_tx = read_u32_be(packet, 4)?;
@@ -111,13 +121,16 @@ async fn connect_phase(
                     ));
                 }
                 if action == ACTION_ERROR {
-                    let msg = String::from_utf8_lossy(packet.get(8..).unwrap_or_default())
-                        .into_owned();
+                    let msg = String::from_utf8_lossy(
+                        packet.get(8..).unwrap_or_default(),
+                    )
+                    .into_owned();
                     return Err(Error::FailureReason(msg));
                 }
                 if action != ACTION_CONNECT || packet.len() < 16 {
                     return Err(Error::UdpProtocol(
-                        "unexpected action or short UDP connect response".to_string(),
+                        "unexpected action or short UDP connect response"
+                            .to_string(),
                     ));
                 }
                 return read_u64_be(packet, 8);
@@ -172,7 +185,9 @@ async fn announce_phase(
             Ok(Ok(len)) => {
                 let packet = resp.get(..len).unwrap_or_default();
                 if packet.len() < 8 {
-                    return Err(Error::UdpProtocol("short UDP announce response".to_string()));
+                    return Err(Error::UdpProtocol(
+                        "short UDP announce response".to_string(),
+                    ));
                 }
                 let action = read_u32_be(packet, 0)?;
                 let resp_tx = read_u32_be(packet, 4)?;
@@ -182,8 +197,10 @@ async fn announce_phase(
                     ));
                 }
                 if action == ACTION_ERROR {
-                    let msg = String::from_utf8_lossy(packet.get(8..).unwrap_or_default())
-                        .into_owned();
+                    let msg = String::from_utf8_lossy(
+                        packet.get(8..).unwrap_or_default(),
+                    )
+                    .into_owned();
                     return Err(Error::FailureReason(msg));
                 }
                 if action != ACTION_ANNOUNCE || packet.len() < 20 {
@@ -199,7 +216,8 @@ async fn announce_phase(
                 let peers_raw = packet.get(20..).unwrap_or_default();
                 if !peers_raw.len().is_multiple_of(6) {
                     return Err(Error::UdpProtocol(
-                        "UDP compact peers payload not divisible by 6".to_string(),
+                        "UDP compact peers payload not divisible by 6"
+                            .to_string(),
                     ));
                 }
                 let (chunks, _) = peers_raw.as_chunks::<6>();
@@ -279,9 +297,14 @@ mod tests {
             numwant: 50,
         };
 
-        let resp = announce_udp_with_backoff(&url, &params, Duration::from_millis(500), 1)
-            .await
-            .unwrap();
+        let resp = announce_udp_with_backoff(
+            &url,
+            &params,
+            Duration::from_millis(500),
+            1,
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.interval, 600);
         assert_eq!(resp.complete, Some(7));
         assert_eq!(resp.incomplete, Some(3));

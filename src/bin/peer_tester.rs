@@ -8,20 +8,15 @@ use qbit::{
 use tokio::{sync::Mutex, task::JoinSet, time::timeout};
 
 #[tokio::main]
-async fn main() {
-    let torrent = Arc::new(
-        Metadata::from_file("test/debian.torrent").expect("Failed reading torrent"),
-    );
-
-    let info = NormalisedInfo::try_from(torrent.as_ref()).unwrap().atomic();
-    let state: Arc<Mutex<State>> = Arc::new(Mutex::new(
-        State::load_or_new_for_info(&info).await.unwrap(),
-    ));
-    let out_dir = env::current_dir().unwrap();
-    let file_layout = Arc::new(FileLayout::build(&out_dir, &info).unwrap());
-    let peers: tracker::Response = tracker::load_cache_or_fetch_tracker(&torrent)
-        .await
-        .expect("Failed fetching tracker");
+async fn main() -> anyhow::Result<()> {
+    let torrent = Arc::new(Metadata::from_file("test/debian.torrent")?);
+    let info = NormalisedInfo::try_from(torrent.as_ref())?.atomic();
+    let state: Arc<Mutex<State>> =
+        Arc::new(Mutex::new(State::load_or_new_for_info(&info).await?));
+    let out_dir = env::current_dir()?;
+    let file_layout = Arc::new(FileLayout::build(&out_dir, &info)?);
+    let peers: tracker::Response =
+        tracker::load_cache_or_fetch_tracker(&torrent).await?;
 
     let connection_list = Arc::new(Mutex::new(Vec::new()));
     let mut join_set = JoinSet::new();
@@ -54,19 +49,18 @@ async fn main() {
     }
     join_set.join_all().await;
 
-    println!(
-        "\x1b[32m{} peers responded, in total\x1b[0m",
-        connection_list.clone().lock().await.len()
-    );
-
     let connection_list = {
         let mut guard = connection_list.lock().await;
         std::mem::take(&mut *guard)
     };
+    println!(
+        "\x1b[32m{} peers responded, in total\x1b[0m",
+        connection_list.len()
+    );
 
     let mut join_set = JoinSet::new();
     let count = Arc::new(Mutex::new(0usize));
-    for i in connection_list {
+    for conn in connection_list {
         join_set.spawn({
             let state = state.clone();
             let info = info.clone();
@@ -75,8 +69,14 @@ async fn main() {
             let receiver = committer.listener();
             let sender = committer.sender();
             async move {
-                let mut session =
-                    PeerSession::new(i, info, file_layout, state, sender, receiver);
+                let mut session = PeerSession::new(
+                    conn,
+                    info,
+                    file_layout,
+                    state,
+                    sender,
+                    receiver,
+                );
                 if let Err(x) = session.run().await {
                     eprintln!("\x1b[033mSession Error {x:?}\x1b[0m");
                 }
@@ -86,9 +86,12 @@ async fn main() {
     }
 
     join_set.spawn(async move {
-        committer.run().await.unwrap();
+        if let Err(err) = committer.run().await {
+            eprintln!("Committer error: {err}");
+        }
     });
 
     join_set.join_all().await;
     eprintln!("All connections closed, {} failed", count.lock().await);
+    Ok(())
 }

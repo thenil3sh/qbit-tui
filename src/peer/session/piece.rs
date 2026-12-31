@@ -29,7 +29,8 @@ impl Piece {
     #[must_use]
     pub fn new(index: u32, piece_len: u32) -> Self {
         let max_block_len = DEFAULT_BLOCK_LEN;
-        let capacity = usize::try_from(piece_len.div_ceil(max_block_len)).unwrap_or(1);
+        let capacity =
+            usize::try_from(piece_len.div_ceil(max_block_len)).unwrap_or(1);
         let mut pending = VecDeque::with_capacity(capacity);
 
         let mut offset = 0u32;
@@ -129,7 +130,12 @@ impl Piece {
     /// # Errors
     /// Returns [`Error::InvalidPieceIndex`], [`Error::InvalidBlockLength`],
     /// [`Error::DuplicateBlock`], or [`Error::UnexpectedBlock`] without panicking.
-    pub fn update_buffer(&mut self, index: u32, offset: u32, data: &[u8]) -> piece::Result<()> {
+    pub fn update_buffer(
+        &mut self,
+        index: u32,
+        offset: u32,
+        data: &[u8],
+    ) -> piece::Result<()> {
         if self.index != index {
             return Err(Error::InvalidPieceIndex);
         }
@@ -150,12 +156,14 @@ impl Piece {
                 block: offset,
             });
         }
-        let expected = usize::try_from(expected_len).map_err(|_| Error::InvalidBlockLength)?;
+        let expected = usize::try_from(expected_len)
+            .map_err(|_| Error::InvalidBlockLength)?;
         if data.len() != expected {
             return Err(Error::InvalidBlockLength);
         }
 
-        let start = usize::try_from(offset).map_err(|_| Error::InvalidBlockLength)?;
+        let start =
+            usize::try_from(offset).map_err(|_| Error::InvalidBlockLength)?;
         let end = start
             .checked_add(data.len())
             .ok_or(Error::InvalidBlockLength)?;
@@ -204,7 +212,8 @@ impl Piece {
 
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        usize::try_from(self.total_blocks()).is_ok_and(|total| total == self.received.len())
+        usize::try_from(self.total_blocks())
+            .is_ok_and(|total| total == self.received.len())
             && self.on_fly.is_empty()
     }
 }
@@ -213,7 +222,9 @@ impl Session {
     /// Forwards downloaded piece to committer, clearing `self.current_piece`
     /// and marking the piece as pending commit in [`State`] so it cannot be
     /// re-requested while disk writes are in flight.
-    pub(crate) async fn handle_completed_piece(&mut self) -> session::Result<()> {
+    pub(crate) async fn handle_completed_piece(
+        &mut self,
+    ) -> session::Result<()> {
         let Some(piece) = self.current_piece.take() else {
             return Ok(());
         };

@@ -67,13 +67,19 @@ impl PiecePicker {
     /// - If every missing piece available from `peer_bf` is already in flight, picks a random
     ///   missing piece available from `peer_bf` in endgame mode (`is_endgame = true`).
     #[must_use]
-    pub fn pick_next(&self, peer_bf: &Bitfield, state: &State) -> Option<(u32, bool)> {
+    pub fn pick_next(
+        &self,
+        peer_bf: &Bitfield,
+        state: &State,
+    ) -> Option<(u32, bool)> {
         let mut rng = rand::rng();
 
         if state.completed_pieces() == 0 {
             let random_first = peer_bf
                 .iter_missing_for(state.bitfield())
-                .filter(|&idx| !state.is_in_flight(idx) && !state.is_pending_commit(idx))
+                .filter(|&idx| {
+                    !state.is_in_flight(idx) && !state.is_pending_commit(idx)
+                })
                 .choose(&mut rng);
             if let Some(idx) = random_first {
                 return Some((idx, false));
@@ -113,7 +119,10 @@ impl PiecePicker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::torrent::{Info, InfoHash, info::{FileMode, NormalisedInfo}};
+    use crate::torrent::{
+        Info, InfoHash,
+        info::{FileMode, NormalisedInfo},
+    };
     use serde_bytes::ByteBuf;
 
     fn make_state(num_pieces: u32) -> State {

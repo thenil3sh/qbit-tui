@@ -8,7 +8,9 @@ const MAX_SERVED_BLOCK_LEN: u32 = 32 * 1024;
 impl Session {
     /// Selects and reserves an interesting piece using the shared [`PiecePicker`].
     /// Returns `Some((index, is_endgame))` or `None` if no piece is currently selectable.
-    pub(crate) async fn reserve_interesting_piece(&self) -> Option<(u32, bool)> {
+    pub(crate) async fn reserve_interesting_piece(
+        &self,
+    ) -> Option<(u32, bool)> {
         let mut state = self.state.lock().await;
         let picked = {
             let picker = self.picker.lock().await;
@@ -24,7 +26,10 @@ impl Session {
 
     /// Updates our record of the peer's bitfield with a single announced piece.
     /// Returns `Ok(was_already_set)` or `Err(Error::BadRequest)` if out of bounds.
-    pub(crate) fn update_bitfield(&mut self, index: u32) -> session::Result<bool> {
+    pub(crate) fn update_bitfield(
+        &mut self,
+        index: u32,
+    ) -> session::Result<bool> {
         self.bit_field.update(index).map_err(|_| Error::BadRequest)
     }
 
@@ -36,7 +41,12 @@ impl Session {
 
     /// Validates an incoming `Request { index, offset, length }` against choking state,
     /// torrent piece bounds, max allowed block size, and our completed bitfield.
-    pub(crate) async fn is_valid_block(&self, index: u32, offset: u32, length: u32) -> bool {
+    pub(crate) async fn is_valid_block(
+        &self,
+        index: u32,
+        offset: u32,
+        length: u32,
+    ) -> bool {
         if self.am_choking || length == 0 || length > MAX_SERVED_BLOCK_LEN {
             return false;
         }

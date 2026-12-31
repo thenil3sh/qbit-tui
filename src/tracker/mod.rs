@@ -94,7 +94,10 @@ pub fn get_url(torrent: &Torrent) -> String {
 /// # Errors
 /// Returns [`Error`] if the scheme is unsupported, network fails, HTTP status is non-success,
 /// or response decoding fails.
-pub async fn announce_url(url: &str, params: &AnnounceParams) -> Result<Response> {
+pub async fn announce_url(
+    url: &str,
+    params: &AnnounceParams,
+) -> Result<Response> {
     if url.starts_with("http://") || url.starts_with("https://") {
         let full_url = build_http_url(url, params);
         let bytes = fetch_tracker_bytes(&full_url).await?;
@@ -111,7 +114,10 @@ pub async fn announce_url(url: &str, params: &AnnounceParams) -> Result<Response
 /// # Errors
 /// Returns [`Error::MissingTracker`] if `torrent` has no tracker URLs, or the last
 /// tracker error if every tracker fails.
-pub async fn announce(torrent: &Torrent, params: &AnnounceParams) -> Result<Response> {
+pub async fn announce(
+    torrent: &Torrent,
+    params: &AnnounceParams,
+) -> Result<Response> {
     let urls = torrent.tracker_urls();
     if urls.is_empty() {
         return Err(Error::MissingTracker);
@@ -135,7 +141,9 @@ pub async fn announce(torrent: &Torrent, params: &AnnounceParams) -> Result<Resp
 ///
 /// # Errors
 /// Returns [`Error`] if no tracker succeeds.
-pub async fn load_cache_or_fetch_tracker(torrent: &Torrent) -> Result<Response> {
+pub async fn load_cache_or_fetch_tracker(
+    torrent: &Torrent,
+) -> Result<Response> {
     let cache = Cache::new(CacheType::TrackerResponse, torrent.info_hash)?;
     if !cache.is_empty()
         && let Ok(bytes) = cache.read()
@@ -231,7 +239,8 @@ mod test {
 
     const VALID_RESPONSE_BODY: &[u8] = b"d8:intervali900e5:peersld2:ip11:77.79.169.44:porti18820eed2:ip12:82.197.75.394:porti40604eed2:ip14:64.135.236.1424:porti55304eed2:ip12:176.102.77.94:porti50413eed2:ip12:51.154.2.2404:porti12102eed2:ip14:193.77.135.1814:porti65382eed2:ip14:146.70.194.1084:porti56116eed2:ip13:70.175.76.2394:porti22222eed2:ip13:62.169.136.764:porti6881eeee";
 
-    async fn server_that_responds_with_valid_response_body() -> (JoinHandle<()>, SocketAddr) {
+    async fn server_that_responds_with_valid_response_body()
+    -> (JoinHandle<()>, SocketAddr) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server_addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -247,10 +256,14 @@ mod test {
 
     #[tokio::test]
     async fn send_get_request_and_parse_response() {
-        let (handle, server_addr) = server_that_responds_with_valid_response_body().await;
+        let (handle, server_addr) =
+            server_that_responds_with_valid_response_body().await;
 
         let mut peer_stream = TcpStream::connect(server_addr).await.unwrap();
-        peer_stream.write_all(b"GET /announce HTTP/1.1\r\n\r\n").await.unwrap();
+        peer_stream
+            .write_all(b"GET /announce HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
         handle.await.unwrap();
 
         let mut response_buffer = Vec::new();
@@ -272,12 +285,16 @@ mod test {
             numwant: 50,
         };
 
-        let plain = build_http_url("http://tracker.example.com/announce", &params);
+        let plain =
+            build_http_url("http://tracker.example.com/announce", &params);
         assert!(plain.contains("/announce?info_hash="));
         assert!(plain.contains("&compact=1"));
         assert!(plain.contains("&event=started"));
 
-        let with_query = build_http_url("http://tracker.example.com/announce?passkey=abc", &params);
+        let with_query = build_http_url(
+            "http://tracker.example.com/announce?passkey=abc",
+            &params,
+        );
         assert!(with_query.contains("/announce?passkey=abc&info_hash="));
         assert!(!with_query.contains("??"));
     }

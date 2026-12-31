@@ -2,7 +2,9 @@ use std::{collections::VecDeque, path::PathBuf};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use qbit::{
-    engine::{ClientSnapshot, PieceVisualState, TorrentSnapshot, TorrentStatus},
+    engine::{
+        ClientSnapshot, PieceVisualState, TorrentSnapshot, TorrentStatus,
+    },
     torrent::InfoHash,
 };
 use ratatui::{
@@ -10,7 +12,9 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Tabs, Widget, Wrap},
+    widgets::{
+        Block, Borders, Cell, Clear, Paragraph, Row, Table, Tabs, Widget, Wrap,
+    },
 };
 use tracing::Level;
 
@@ -199,7 +203,8 @@ impl App {
             }
             KeyCode::Char('r' | 'R') => {
                 if let Some(torrent) = self.selected_torrent_snapshot() {
-                    self.actions.push_back(UiAction::Recheck(torrent.info_hash));
+                    self.actions
+                        .push_back(UiAction::Recheck(torrent.info_hash));
                 }
             }
             _ => {}
@@ -217,7 +222,8 @@ impl App {
             KeyCode::Enter => {
                 let trimmed = modal.input.trim();
                 if trimmed.is_empty() {
-                    modal.error = Some("Enter a .torrent file path".to_string());
+                    modal.error =
+                        Some("Enter a .torrent file path".to_string());
                 } else {
                     let path = PathBuf::from(trimmed);
                     modal.error = None;
@@ -260,7 +266,10 @@ impl App {
 
     fn render_header(&self, area: Rect, buf: &mut Buffer) {
         let header = Line::from(vec![
-            Span::styled(" qbit ", Style::new().fg(Color::Black).bg(Color::Cyan).bold()),
+            Span::styled(
+                " qbit ",
+                Style::new().fg(Color::Black).bg(Color::Cyan).bold(),
+            ),
             Span::raw(format!(
                 "  port: {}  |  torrents: {}  |  ↓ {}  ↑ {}",
                 self.snapshot.listen_port,
@@ -289,8 +298,10 @@ impl App {
             return;
         }
 
-        let header = Row::new(["Name", "Status", "Progress", "Size", "Down", "Up", "ETA", "Peers"])
-            .style(Style::new().bold().fg(Color::Yellow));
+        let header = Row::new([
+            "Name", "Status", "Progress", "Size", "Down", "Up", "ETA", "Peers",
+        ])
+        .style(Style::new().bold().fg(Color::Yellow));
 
         let rows = self.snapshot.torrents.iter().enumerate().map(|(idx, t)| {
             let selected = idx == self.selected_torrent;
@@ -303,10 +314,13 @@ impl App {
                 TorrentStatus::Error(_) => Color::Red,
             };
             let pct = format!("{:5.1}%", t.progress_ratio() * 100.0);
-            let eta = t.eta_seconds().map_or_else(|| "-".to_string(), format_eta);
+            let eta =
+                t.eta_seconds().map_or_else(|| "-".to_string(), format_eta);
 
             let row_style = if selected {
-                Style::new().bg(Color::DarkGray).add_modifier(Modifier::BOLD)
+                Style::new()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::new()
             };
@@ -351,10 +365,11 @@ impl App {
             .constraints([Constraint::Length(2), Constraint::Fill(1)])
             .areas(area);
 
-        let tabs = Tabs::new(vec!["[1] Overview & Pieces", "[2] Peers", "[3] Logs"])
-            .select(self.active_tab.index())
-            .highlight_style(Style::new().fg(Color::Cyan).bold())
-            .divider(" | ");
+        let tabs =
+            Tabs::new(vec!["[1] Overview & Pieces", "[2] Peers", "[3] Logs"])
+                .select(self.active_tab.index())
+                .highlight_style(Style::new().fg(Color::Cyan).bold())
+                .divider(" | ");
         tabs.render(tabs_area, buf);
 
         match self.active_tab {
@@ -435,8 +450,9 @@ impl App {
             return;
         }
 
-        let header = Row::new(["Address", "Client", "Flags", "Down", "Up", "Rx", "Tx"])
-            .style(Style::new().bold().fg(Color::Yellow));
+        let header =
+            Row::new(["Address", "Client", "Flags", "Down", "Up", "Rx", "Tx"])
+                .style(Style::new().bold().fg(Color::Yellow));
 
         let rows = t.peers.iter().skip(self.detail_scroll).map(|p| {
             let flags = format!(
@@ -503,11 +519,16 @@ impl App {
                     Level::ERROR => Style::new().fg(Color::Red).bold(),
                     Level::WARN => Style::new().fg(Color::Yellow),
                     Level::INFO => Style::new().fg(Color::Green),
-                    Level::DEBUG | Level::TRACE => Style::new().fg(Color::DarkGray),
+                    Level::DEBUG | Level::TRACE => {
+                        Style::new().fg(Color::DarkGray)
+                    }
                 };
                 Line::from(vec![
                     Span::styled(format!("[{:5}] ", e.level), level_style),
-                    Span::styled(format!("{}: ", e.target), Style::new().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("{}: ", e.target),
+                        Style::new().fg(Color::DarkGray),
+                    ),
                     Span::raw(e.message.clone()),
                 ])
             })
@@ -582,7 +603,10 @@ impl App {
             Line::from(format!("> {}_", modal.input)),
         ];
         if let Some(err) = modal.error.as_deref() {
-            lines.push(Line::from(Span::styled(err, Style::new().fg(Color::Red))));
+            lines.push(Line::from(Span::styled(
+                err,
+                Style::new().fg(Color::Red),
+            )));
         }
 
         Paragraph::new(lines)
@@ -597,15 +621,16 @@ impl App {
 
 impl Widget for &mut App {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let [header_area, torrents_area, details_area, footer_area] = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Percentage(42),
-                Constraint::Fill(1),
-                Constraint::Length(1),
-            ])
-            .areas(area);
+        let [header_area, torrents_area, details_area, footer_area] =
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(2),
+                    Constraint::Percentage(42),
+                    Constraint::Fill(1),
+                    Constraint::Length(1),
+                ])
+                .areas(area);
 
         self.render_header(header_area, buf);
         self.render_torrents(torrents_area, buf);
@@ -621,7 +646,10 @@ impl Widget for &mut App {
     }
 }
 
-fn render_piece_map(pieces: &[PieceVisualState], width: usize) -> Vec<Span<'static>> {
+fn render_piece_map(
+    pieces: &[PieceVisualState],
+    width: usize,
+) -> Vec<Span<'static>> {
     if pieces.is_empty() || width == 0 {
         return vec![Span::styled("-", Style::new().fg(Color::DarkGray))];
     }
@@ -778,7 +806,10 @@ mod tests {
         app2.close_add_modal();
         assert!(app2.add_modal.is_none());
 
-        app2.handle_key(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        app2.handle_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        ));
         assert!(app2.should_quit);
     }
 

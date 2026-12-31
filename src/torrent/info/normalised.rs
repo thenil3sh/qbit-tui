@@ -30,7 +30,8 @@ impl NormalisedInfo {
         if index >= self.num_pieces {
             return None;
         }
-        let start = u64::from(index).checked_mul(u64::from(self.piece_length))?;
+        let start =
+            u64::from(index).checked_mul(u64::from(self.piece_length))?;
         let end = start
             .checked_add(u64::from(self.piece_length))
             .unwrap_or(self.total_length)
@@ -43,7 +44,10 @@ impl NormalisedInfo {
     /// # Errors
     /// Returns [`Error::InvalidTorrent`] if `piece_length == 0`, `total_length == 0`,
     /// `pieces.len()` is not a multiple of 20, or the piece count disagrees with `total_length`.
-    pub(crate) fn try_new(info: &Info, info_hash: InfoHash) -> torrent::Result<Self> {
+    pub(crate) fn try_new(
+        info: &Info,
+        info_hash: InfoHash,
+    ) -> torrent::Result<Self> {
         if info.piece_length == 0 {
             return Err(Error::InvalidTorrent("piece length must be non-zero"));
         }
@@ -57,20 +61,27 @@ impl NormalisedInfo {
             FileMode::Single { length } => *length,
             FileMode::Multiple { files } => {
                 if files.is_empty() {
-                    return Err(Error::InvalidTorrent("multi-file torrent has no files"));
+                    return Err(Error::InvalidTorrent(
+                        "multi-file torrent has no files",
+                    ));
                 }
                 files
                     .iter()
                     .try_fold(0u64, |acc, f| acc.checked_add(f.length))
-                    .ok_or(Error::InvalidTorrent("total torrent length overflows u64"))?
+                    .ok_or(Error::InvalidTorrent(
+                        "total torrent length overflows u64",
+                    ))?
             }
         };
 
         if total_length == 0 {
-            return Err(Error::InvalidTorrent("torrent total length must be non-zero"));
+            return Err(Error::InvalidTorrent(
+                "torrent total length must be non-zero",
+            ));
         }
 
-        let expected_pieces = total_length.div_ceil(u64::from(info.piece_length));
+        let expected_pieces =
+            total_length.div_ceil(u64::from(info.piece_length));
         let actual_pieces = u64::try_from(info.pieces.len() / 20)
             .map_err(|_| Error::InvalidTorrent("piece count overflows u64"))?;
 
@@ -80,8 +91,9 @@ impl NormalisedInfo {
             ));
         }
 
-        let num_pieces = u32::try_from(actual_pieces)
-            .map_err(|_| Error::InvalidTorrent("piece count exceeds u32::MAX"))?;
+        let num_pieces = u32::try_from(actual_pieces).map_err(|_| {
+            Error::InvalidTorrent("piece count exceeds u32::MAX")
+        })?;
 
         Ok(Self {
             name: info.name.clone(),

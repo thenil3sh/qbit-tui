@@ -20,8 +20,14 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2.8.2
 
-      - name: Build
-        run: cargo check
+      - name: Check Formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
       - name: Test
-        run: cargo test
+        run: cargo test --all-targets
+
+      - name: Doctests
+        run: cargo test --doc

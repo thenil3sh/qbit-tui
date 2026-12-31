@@ -1,4 +1,7 @@
-use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, net::SocketAddr, path::Path, sync::Arc,
+    time::Duration,
+};
 
 use tokio::{
     net::TcpListener,
@@ -16,7 +19,8 @@ mod torrent_actor;
 pub use config::EngineConfig;
 pub use error::{Error, Result};
 pub use snapshot::{
-    ClientSnapshot, FileSnapshot, PeerSnapshot, PieceVisualState, TorrentSnapshot, TorrentStatus,
+    ClientSnapshot, FileSnapshot, PeerSnapshot, PieceVisualState,
+    TorrentSnapshot, TorrentStatus,
 };
 
 use crate::{
@@ -81,7 +85,10 @@ impl EngineHandle {
     ///
     /// # Errors
     /// Returns [`Error`] if parsing the `.torrent` fails or the engine has shut down.
-    pub async fn add_torrent_file(&self, path: impl AsRef<Path>) -> Result<InfoHash> {
+    pub async fn add_torrent_file(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<InfoHash> {
         let metadata = Metadata::from_file(path.as_ref())?;
         self.add_metadata(metadata).await
     }
@@ -165,7 +172,9 @@ impl Engine {
     /// # Errors
     /// Returns [`Error::Io`] if binding both the configured port and ephemeral fallback port fails.
     pub async fn start(config: EngineConfig) -> Result<EngineHandle> {
-        let listener = match TcpListener::bind(("0.0.0.0", config.listen_port)).await {
+        let listener = match TcpListener::bind(("0.0.0.0", config.listen_port))
+            .await
+        {
             Ok(l) => l,
             Err(err) if config.listen_port != 0 => {
                 warn!(
@@ -220,7 +229,8 @@ struct EngineRuntime {
 
 impl EngineRuntime {
     async fn run(mut self) {
-        let (inbound_tx, mut inbound_rx) = mpsc::channel::<(InfoHash, Connection)>(32);
+        let (inbound_tx, mut inbound_rx) =
+            mpsc::channel::<(InfoHash, Connection)>(32);
         let mut snap_tick = tokio::time::interval(Duration::from_millis(250));
         snap_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -290,7 +300,8 @@ impl EngineRuntime {
             std::net::IpAddr::V4(v4) => v4,
             std::net::IpAddr::V6(_) => return,
         };
-        let mut conn = Connection::from_stream(Peer::new(ipv4, addr.port()), sock);
+        let mut conn =
+            Connection::from_stream(Peer::new(ipv4, addr.port()), sock);
         match conn.read_inbound_handshake().await {
             Ok((info_hash, _)) => {
                 let _ = tx.send((info_hash, conn)).await;
@@ -307,8 +318,10 @@ impl EngineRuntime {
         if self.torrents.contains_key(&info_hash) {
             return Err(Error::AlreadyExists(info_hash));
         }
-        let layout = FileLayout::build(&self.config.output_dir, &info)?.atomic();
-        let (state, loaded_from_disk) = State::load_status_for_info(&info).await?;
+        let layout =
+            FileLayout::build(&self.config.output_dir, &info)?.atomic();
+        let (state, loaded_from_disk) =
+            State::load_status_for_info(&info).await?;
 
         let (cmd_tx, snap_rx, handle) = TorrentActor::spawn(
             Arc::new(metadata),
@@ -333,7 +346,11 @@ impl EngineRuntime {
         Ok(info_hash)
     }
 
-    async fn send_actor(&self, info_hash: &InfoHash, cmd: ActorCommand) -> Result<()> {
+    async fn send_actor(
+        &self,
+        info_hash: &InfoHash,
+        cmd: ActorCommand,
+    ) -> Result<()> {
         let entry = self
             .torrents
             .get(info_hash)
@@ -362,7 +379,8 @@ impl EngineRuntime {
         for hash in &self.order {
             if let Some(entry) = self.torrents.get(hash) {
                 let snap = entry.snap_rx.borrow().clone();
-                total_down_bps = total_down_bps.saturating_add(snap.down_rate_bps);
+                total_down_bps =
+                    total_down_bps.saturating_add(snap.down_rate_bps);
                 total_up_bps = total_up_bps.saturating_add(snap.up_rate_bps);
                 torrents.push(snap);
             }
@@ -393,7 +411,12 @@ mod tests {
 
     use super::*;
 
-    fn build_single_torrent_bytes(announce: &str, name: &str, piece_len: u32, data: &[u8]) -> Vec<u8> {
+    fn build_single_torrent_bytes(
+        announce: &str,
+        name: &str,
+        piece_len: u32,
+        data: &[u8],
+    ) -> Vec<u8> {
         let mut pieces = Vec::new();
         for chunk in data.chunks(piece_len as usize) {
             pieces.extend_from_slice(&Sha1::digest(chunk));
@@ -403,15 +426,21 @@ mod tests {
         let mut info = Vec::new();
         info.push(b'd');
         info.extend_from_slice(format!("6:lengthi{}e", data.len()).as_bytes());
-        info.extend_from_slice(format!("4:name{}:{}", name.len(), name).as_bytes());
-        info.extend_from_slice(format!("12:piece lengthi{}e", piece_len).as_bytes());
+        info.extend_from_slice(
+            format!("4:name{}:{}", name.len(), name).as_bytes(),
+        );
+        info.extend_from_slice(
+            format!("12:piece lengthi{}e", piece_len).as_bytes(),
+        );
         info.extend_from_slice(format!("6:pieces{}:", pieces.len()).as_bytes());
         info.extend_from_slice(&pieces);
         info.push(b'e');
 
         let mut root = Vec::new();
         root.push(b'd');
-        root.extend_from_slice(format!("8:announce{}:{}", announce.len(), announce).as_bytes());
+        root.extend_from_slice(
+            format!("8:announce{}:{}", announce.len(), announce).as_bytes(),
+        );
         root.extend_from_slice(b"4:info");
         root.extend_from_slice(&info);
         root.push(b'e');
@@ -426,7 +455,8 @@ mod tests {
         let seeder_out = TempDir::new().unwrap();
         let leecher_out = TempDir::new().unwrap();
 
-        let payload: Vec<u8> = (0..40_000u32).map(|i| ((i * 13) % 251) as u8).collect();
+        let payload: Vec<u8> =
+            (0..40_000u32).map(|i| ((i * 13) % 251) as u8).collect();
         let filename = "engine_test.bin";
 
         // Write file onto seeder's output_dir before starting seeder engine
@@ -557,7 +587,8 @@ mod tests {
         .await
         .expect("leecher engine did not complete download");
 
-        let downloaded = fs::read(leecher_out.path().join(filename)).await.unwrap();
+        let downloaded =
+            fs::read(leecher_out.path().join(filename)).await.unwrap();
         assert_eq!(downloaded, payload);
 
         leecher_engine.shutdown().await;
@@ -574,13 +605,15 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn engine_recovers_dial_capacity_after_failed_peers_and_rejects_unknown_inbound() {
+    async fn engine_recovers_dial_capacity_after_failed_peers_and_rejects_unknown_inbound()
+     {
         let seeder_state_dir = TempDir::new().unwrap();
         let leecher_state_dir = TempDir::new().unwrap();
         let seeder_out = TempDir::new().unwrap();
         let leecher_out = TempDir::new().unwrap();
 
-        let payload: Vec<u8> = (0..16_384u32).map(|i| ((i * 3) % 251) as u8).collect();
+        let payload: Vec<u8> =
+            (0..16_384u32).map(|i| ((i * 3) % 251) as u8).collect();
         let filename = "dial_recovery.bin";
         fs::write(seeder_out.path().join(filename), &payload)
             .await
@@ -614,9 +647,10 @@ mod tests {
         let seeder_port = seeder_engine.listen_port();
 
         // Unknown info_hash sent to seeder's inbound port must NOT receive a handshake reply.
-        let mut stray_sock = tokio::net::TcpStream::connect(("127.0.0.1", seeder_port))
-            .await
-            .unwrap();
+        let mut stray_sock =
+            tokio::net::TcpStream::connect(("127.0.0.1", seeder_port))
+                .await
+                .unwrap();
         let unknown_hs = Handshake::new(&InfoHash::from([0x99; 20]));
         stray_sock.write_all(unknown_hs.bytes()).await.unwrap();
         let mut reply_buf = [0u8; 68];
@@ -706,7 +740,8 @@ mod tests {
         .await
         .expect("leecher did not recover dial slots after dead peers");
 
-        let downloaded = fs::read(leecher_out.path().join(filename)).await.unwrap();
+        let downloaded =
+            fs::read(leecher_out.path().join(filename)).await.unwrap();
         assert_eq!(downloaded, payload);
 
         leecher_engine.shutdown().await;

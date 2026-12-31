@@ -13,9 +13,15 @@ const MAX_PENDING_UPLOADS: usize = 64;
 const MAX_BAD_PIECE_STRIKES: u8 = 3;
 
 impl Session {
-    pub(crate) async fn handle_event(&mut self, event: Event) -> session::Result<()> {
+    pub(crate) async fn handle_event(
+        &mut self,
+        event: Event,
+    ) -> session::Result<()> {
         match event {
-            Event::BitFieldUpdated | Event::UnchokedMe | Event::Have(_) | Event::KeepAlive => {
+            Event::BitFieldUpdated
+            | Event::UnchokedMe
+            | Event::Have(_)
+            | Event::KeepAlive => {
                 // Interest, piece reservation, and request pipelining are handled
                 // uniformly by `try_reschedule()` after every event.
             }
@@ -25,7 +31,9 @@ impl Session {
                 data,
             } => self.handle_piece(index, offset, data).await?,
             Event::PeerInterested => {
-                if self.choking_mode == ChokingMode::AutoUnchoke && self.am_choking {
+                if self.choking_mode == ChokingMode::AutoUnchoke
+                    && self.am_choking
+                {
                     self.am_choking = false;
                     self.sync_metrics_flags();
                     self.connection.send(Message::Unchoke).await?;
@@ -54,7 +62,9 @@ impl Session {
                 length,
             } => {
                 self.pending_uploads.retain(|req| {
-                    !(req.index == index && req.offset == offset && req.length == length)
+                    !(req.index == index
+                        && req.offset == offset
+                        && req.length == length)
                 });
             }
             Event::Ignore => {
@@ -77,7 +87,9 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) async fn drain_pending_uploads(&mut self) -> session::Result<()> {
+    pub(crate) async fn drain_pending_uploads(
+        &mut self,
+    ) -> session::Result<()> {
         if self.am_choking {
             self.pending_uploads.clear();
             return Ok(());
@@ -131,7 +143,12 @@ impl Session {
         }
     }
 
-    async fn handle_piece(&mut self, index: u32, offset: u32, data: Bytes) -> session::Result<()> {
+    async fn handle_piece(
+        &mut self,
+        index: u32,
+        offset: u32,
+        data: Bytes,
+    ) -> session::Result<()> {
         let Some(ref mut piece) = self.current_piece else {
             // Stale block arriving after choke or endgame cancel.
             return Ok(());
@@ -171,7 +188,8 @@ impl Session {
                     self.state.lock().await.remove_in_flight(index);
                 }
                 self.current_piece_endgame = false;
-                self.bad_piece_strikes = self.bad_piece_strikes.saturating_add(1);
+                self.bad_piece_strikes =
+                    self.bad_piece_strikes.saturating_add(1);
                 if self.bad_piece_strikes >= MAX_BAD_PIECE_STRIKES {
                     return Err(Error::ProtocolViolation);
                 }
@@ -180,7 +198,10 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) async fn handle_message(&mut self, message: Message) -> session::Result<Event> {
+    pub(crate) async fn handle_message(
+        &mut self,
+        message: Message,
+    ) -> session::Result<Event> {
         match message {
             Message::Bitfield(x) => {
                 let had_bits = !self.bit_field.is_empty();

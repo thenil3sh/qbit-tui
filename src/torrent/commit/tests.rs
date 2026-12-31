@@ -19,10 +19,12 @@ where
     Fut: Future<Output = T>,
 {
     let temp_dir = TempDir::new().unwrap();
-    let file_layout = FileLayout::build(temp_dir.path(), &info).unwrap().atomic();
+    let file_layout =
+        FileLayout::build(temp_dir.path(), &info).unwrap().atomic();
     let state = Arc::new(Mutex::new(state));
 
-    let committer = Committer::new(state, info.info_hash, info, file_layout.clone());
+    let committer =
+        Committer::new(state, info.info_hash, info, file_layout.clone());
     committer.init_storage().await.unwrap();
     let result = f(committer, file_layout).await;
     drop(temp_dir);
@@ -43,11 +45,14 @@ async fn commit_single_piece_in_single_file_and_finalize() {
         };
         committer.commit(&job).await.unwrap();
 
-        let part_bytes = tokio::fs::read(&layout.files()[0].part_path).await.unwrap();
+        let part_bytes =
+            tokio::fs::read(&layout.files()[0].part_path).await.unwrap();
         assert_eq!(part_bytes, data);
 
         committer.finalize_files().await.unwrap();
-        let final_bytes = tokio::fs::read(&layout.files()[0].final_path).await.unwrap();
+        let final_bytes = tokio::fs::read(&layout.files()[0].final_path)
+            .await
+            .unwrap();
         assert_eq!(final_bytes, data);
         assert!(!layout.files()[0].part_path.exists());
     })
@@ -99,8 +104,12 @@ async fn commit_multi_file_piece_spanning_boundary_without_collision() {
 
         committer.finalize_files().await.unwrap();
 
-        let f0 = tokio::fs::read(&layout.files()[0].final_path).await.unwrap();
-        let f1 = tokio::fs::read(&layout.files()[1].final_path).await.unwrap();
+        let f0 = tokio::fs::read(&layout.files()[0].final_path)
+            .await
+            .unwrap();
+        let f1 = tokio::fs::read(&layout.files()[1].final_path)
+            .await
+            .unwrap();
         assert_eq!(f0, vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(f1, vec![6, 7, 8, 9, 10, 11, 12, 13]);
     })

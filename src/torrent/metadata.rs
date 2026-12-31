@@ -13,7 +13,9 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-fn deserialize_url_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+fn deserialize_url_list<'de, D>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -22,7 +24,10 @@ where
     impl<'de> serde::de::Visitor<'de> for UrlListVisitor {
         type Value = Vec<String>;
 
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn expecting(
+            &self,
+            formatter: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
             formatter.write_str("a url string or list of url strings")
         }
 
@@ -68,9 +73,17 @@ pub struct Metadata {
     pub announce: Option<String>,
     #[serde(rename = "announce-list", default)]
     pub announce_list: Vec<Vec<String>>,
-    #[serde(rename = "created by", default, deserialize_with = "some_from_value")]
+    #[serde(
+        rename = "created by",
+        default,
+        deserialize_with = "some_from_value"
+    )]
     pub created_by: Option<String>,
-    #[serde(rename = "creation date", default, deserialize_with = "some_from_value")]
+    #[serde(
+        rename = "creation date",
+        default,
+        deserialize_with = "some_from_value"
+    )]
     pub creation_date: Option<u64>,
 
     pub info: Info,
@@ -81,7 +94,11 @@ pub struct Metadata {
     #[serde(default)]
     info_byte: RawInfo,
 
-    #[serde(rename = "url-list", default, deserialize_with = "deserialize_url_list")]
+    #[serde(
+        rename = "url-list",
+        default,
+        deserialize_with = "deserialize_url_list"
+    )]
     pub url_list: Vec<String>,
 }
 
@@ -166,8 +183,8 @@ impl Metadata {
     /// Gives out fake metadata (only for tests).
     #[cfg(test)]
     pub(crate) fn fake() -> Self {
-        use serde_bytes::ByteBuf;
         use crate::torrent::info::FileMode;
+        use serde_bytes::ByteBuf;
 
         let piece_length = 16 * 1024u64;
         let length = piece_length;
@@ -195,7 +212,8 @@ impl Debug for Info {
         let bytes = self.total_length();
         let hi = u32::try_from(bytes >> 32).unwrap_or(0);
         let lo = u32::try_from(bytes & u64::from(u32::MAX)).unwrap_or(0);
-        let mib = f64::from(hi).mul_add(4_294_967_296.0, f64::from(lo)) / (1024.0 * 1024.0);
+        let mib = f64::from(hi).mul_add(4_294_967_296.0, f64::from(lo))
+            / (1024.0 * 1024.0);
         f.debug_struct("Info")
             .field("length", &format!("{bytes} bytes ({mib:.2} MiB)"))
             .field("name", &self.name)
@@ -236,7 +254,10 @@ mod tests {
     fn rejects_invalid_or_empty_torrent_without_panicking() {
         assert!(Metadata::from_bytes(b"").is_err());
         assert!(Metadata::from_bytes(b"not bencode").is_err());
-        assert!(Metadata::from_file("/nonexistent/path/to/torrent.torrent").is_err());
+        assert!(
+            Metadata::from_file("/nonexistent/path/to/torrent.torrent")
+                .is_err()
+        );
     }
 
     #[test]

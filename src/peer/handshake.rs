@@ -41,7 +41,10 @@ impl Handshake {
     ///
     /// # Errors
     /// Returns [`io::ErrorKind::InvalidData`] if the protocol header or `info_hash` mismatches.
-    pub fn validate_response(&self, response: &[u8; 68]) -> io::Result<[u8; 20]> {
+    pub fn validate_response(
+        &self,
+        response: &[u8; 68],
+    ) -> io::Result<[u8; 20]> {
         let (remote_hash, remote_peer_id) = Self::parse(response)?;
         if remote_hash.as_ref() != &self.0[28..48] {
             return Err(io::Error::new(

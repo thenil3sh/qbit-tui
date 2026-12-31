@@ -316,7 +316,9 @@ impl ChokeCoordinator {
                 .collect();
             if remaining.is_empty() {
                 self.optimistic_peer = None;
-            } else if let Some(&chosen) = remaining.get(self.optimistic_cursor % remaining.len()) {
+            } else if let Some(&chosen) =
+                remaining.get(self.optimistic_cursor % remaining.len())
+            {
                 self.optimistic_cursor = self.optimistic_cursor.wrapping_add(1);
                 self.optimistic_peer = Some(chosen);
             }
@@ -327,11 +329,13 @@ impl ChokeCoordinator {
         }
 
         for (&id, peer) in &self.peers {
-            let should_unchoke = unchoked_set.contains(&id) && peer.metrics.is_interested();
+            let should_unchoke =
+                unchoked_set.contains(&id) && peer.metrics.is_interested();
             let should_choke = !should_unchoke;
             let currently_choking = peer.metrics.am_choking();
             if currently_choking != should_choke {
-                let _ = peer.tx.try_send(SessionCommand::SetChoking(should_choke));
+                let _ =
+                    peer.tx.try_send(SessionCommand::SetChoking(should_choke));
             }
         }
     }

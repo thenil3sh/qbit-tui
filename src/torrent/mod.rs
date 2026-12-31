@@ -7,7 +7,9 @@ mod state;
 pub mod storage;
 pub mod verify;
 
-pub use commit::{CommitEvent, Committer, Error as CommitError, Job as CommitJob};
+pub use commit::{
+    CommitEvent, Committer, Error as CommitError, Job as CommitJob,
+};
 pub use error::{Error, Result};
 pub use info::Info;
 pub use info::InfoHash;

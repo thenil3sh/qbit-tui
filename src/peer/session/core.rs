@@ -9,7 +9,10 @@ use crate::{
         choking::{PeerMetrics, SessionCommand},
         session,
     },
-    torrent::{self, CommitEvent, CommitJob, FileLayout, PiecePicker, commit, info::NormalisedInfo},
+    torrent::{
+        self, CommitEvent, CommitJob, FileLayout, PiecePicker, commit,
+        info::NormalisedInfo,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +108,8 @@ impl Session {
         commit_tx: mpsc::Sender<CommitJob>,
         commit_rx: broadcast::Receiver<commit::Event>,
     ) -> Self {
-        let num_pieces = usize::try_from(torrent_info.num_pieces()).unwrap_or(0);
+        let num_pieces =
+            usize::try_from(torrent_info.num_pieces()).unwrap_or(0);
         Self {
             commit_tx,
             commit_rx,

@@ -46,10 +46,9 @@ impl Cli {
     /// Converts parsed CLI flags into an [`EngineConfig`].
     #[must_use]
     pub fn to_engine_config(&self) -> EngineConfig {
-        let output_dir = self
-            .output
-            .clone()
-            .unwrap_or_else(|| dirs::download_dir().unwrap_or_else(|| PathBuf::from(".")));
+        let output_dir = self.output.clone().unwrap_or_else(|| {
+            dirs::download_dir().unwrap_or_else(|| PathBuf::from("."))
+        });
         EngineConfig {
             output_dir,
             listen_port: self.port,

@@ -52,7 +52,8 @@ pub async fn verify_on_disk(
             continue;
         };
 
-        let Ok(bytes) = read_block(info, layout, index, 0, piece_len).await else {
+        let Ok(bytes) = read_block(info, layout, index, 0, piece_len).await
+        else {
             continue;
         };
 
@@ -60,7 +61,8 @@ pub async fn verify_on_disk(
         hasher.update(&bytes);
         let actual: [u8; 20] = hasher.finalize().into();
 
-        if &actual == expected_hash && state.mark_piece_complete(index).is_ok() {
+        if &actual == expected_hash && state.mark_piece_complete(index).is_ok()
+        {
             verified_pieces += 1;
         }
     }
@@ -110,7 +112,8 @@ mod tests {
                 ],
             },
         };
-        let norm = NormalisedInfo::try_new(&info, InfoHash::from([0x33; 20])).unwrap();
+        let norm =
+            NormalisedInfo::try_new(&info, InfoHash::from([0x33; 20])).unwrap();
         let layout = FileLayout::build(temp.path(), &norm).unwrap();
         fs::create_dir_all(layout.files()[0].part_path.parent().unwrap())
             .await
@@ -141,7 +144,8 @@ mod tests {
             .await
             .unwrap();
 
-        let summary2 = verify_on_disk(&norm, &layout, &mut state).await.unwrap();
+        let summary2 =
+            verify_on_disk(&norm, &layout, &mut state).await.unwrap();
         assert_eq!(summary2.verified_pieces, 2);
         assert!(state.is_complete());
     }

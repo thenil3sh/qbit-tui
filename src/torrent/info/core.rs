@@ -41,7 +41,8 @@ impl Info {
             return None;
         }
         let total_length = self.total_length();
-        let start = u64::from(index).checked_mul(u64::from(self.piece_length))?;
+        let start =
+            u64::from(index).checked_mul(u64::from(self.piece_length))?;
         if start >= total_length {
             return None;
         }
@@ -56,7 +57,9 @@ impl Info {
     pub fn total_length(&self) -> u64 {
         match self.file_mode.as_ref() {
             FileMode::Single { length } => *length,
-            FileMode::Multiple { files } => files.iter().map(|f| f.length).sum(),
+            FileMode::Multiple { files } => {
+                files.iter().map(|f| f.length).sum()
+            }
         }
     }
 
