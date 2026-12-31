@@ -174,6 +174,10 @@ impl State {
             .join("state.cbor"))
     }
 
+    pub(crate) fn clear_in_flight(&mut self) {
+        self.in_flight.clear();
+    }
+
     pub(crate) fn remove_in_flight(&mut self, piece: u32) {
         self.in_flight.remove(&piece);
     }

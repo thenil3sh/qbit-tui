@@ -11,6 +11,12 @@ pub struct Id([u8; 20]);
 
 impl Id {
     /// Generates a new peer ID prefixed with `-OREKOO-`.
+    #[must_use]
+    pub fn generate() -> Self {
+        Self::new()
+    }
+
+    /// Generates a new peer ID prefixed with `-OREKOO-`.
     fn new() -> Self {
         let mut byte_array: [u8; 20] = [0; 20];
 

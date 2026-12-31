@@ -17,7 +17,8 @@ use tracing_subscriber::{
 };
 
 use crate::ui::{
-    app::{App, UiAction, format_bytes, format_rate},
+    app::{App, UiAction},
+    format::{format_bytes, format_rate},
     log_layer::{LogBuffer, TuiLogLayer},
 };
 

@@ -7,14 +7,14 @@ use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
-    time::MissedTickBehavior,
+    time::{MissedTickBehavior, timeout},
 };
 use tracing::{debug, info, warn};
 
+mod actor;
 pub mod config;
 pub mod error;
 pub mod snapshot;
-mod torrent_actor;
 
 pub use config::EngineConfig;
 pub use error::{Error, Result};
@@ -24,8 +24,8 @@ pub use snapshot::{
 };
 
 use crate::{
-    engine::torrent_actor::{ActorCommand, TorrentActor},
-    peer::{Connection, Handshake, Peer},
+    engine::actor::{ActorCommand, TorrentActor, TorrentActorArgs},
+    peer::{Connection, Handshake, Peer, id::Id as PeerId},
     torrent::{FileLayout, InfoHash, Metadata, State, info::NormalisedInfo},
 };
 
@@ -200,6 +200,7 @@ impl Engine {
 
         let runtime = EngineRuntime {
             config,
+            peer_id: PeerId::generate(),
             listen_port,
             listener,
             cmd_rx,
@@ -219,6 +220,7 @@ impl Engine {
 
 struct EngineRuntime {
     config: EngineConfig,
+    peer_id: PeerId,
     listen_port: u16,
     listener: TcpListener,
     cmd_rx: mpsc::Receiver<EngineCommand>,
@@ -240,7 +242,7 @@ impl EngineRuntime {
                     match cmd {
                         Some(EngineCommand::AddTorrent { metadata, reply }) => {
                             let res = self.add_torrent(*metadata).await;
-                            self.publish_snapshot();
+                            self.publish_snapshot(res.is_ok());
                             let _ = reply.send(res);
                         }
                         Some(EngineCommand::Pause { info_hash, reply }) => {
@@ -277,15 +279,40 @@ impl EngineRuntime {
                 Some((info_hash, mut conn)) = inbound_rx.recv() => {
                     if let Some(entry) = self.torrents.get(&info_hash) {
                         let actor_tx = entry.cmd_tx.clone();
+                        let engine_peer_id = self.peer_id;
+                        let addr = conn.peer.socket_addr();
+                        let peer_id = conn.peer.id;
                         tokio::spawn(async move {
-                            if conn.send_handshake(&Handshake::new(&info_hash)).await.is_ok() {
-                                let _ = actor_tx.send(ActorCommand::InboundPeer(conn)).await;
+                            let (reply, rx) = oneshot::channel();
+                            if actor_tx
+                                .send(ActorCommand::CanAcceptInbound {
+                                    addr,
+                                    peer_id,
+                                    reply,
+                                })
+                                .await
+                                .is_ok()
+                                && matches!(
+                                    timeout(Duration::from_secs(2), rx).await,
+                                    Ok(Ok(true))
+                                )
+                                && conn
+                                    .send_handshake(&Handshake::with_peer_id(
+                                        &info_hash,
+                                        engine_peer_id,
+                                    ))
+                                    .await
+                                    .is_ok()
+                            {
+                                let _ = actor_tx
+                                    .send(ActorCommand::InboundPeer(conn))
+                                    .await;
                             }
                         });
                     }
                 }
                 _ = snap_tick.tick() => {
-                    self.publish_snapshot();
+                    self.publish_snapshot(false);
                 }
             }
         }
@@ -323,15 +350,16 @@ impl EngineRuntime {
         let (state, loaded_from_disk) =
             State::load_status_for_info(&info).await?;
 
-        let (cmd_tx, snap_rx, handle) = TorrentActor::spawn(
-            Arc::new(metadata),
+        let (cmd_tx, snap_rx, handle) = TorrentActor::spawn(TorrentActorArgs {
+            metadata: Arc::new(metadata),
             info,
             layout,
-            state,
+            initial_state: state,
             loaded_from_disk,
-            self.config.clone(),
-            self.listen_port,
-        );
+            config: self.config.clone(),
+            peer_id: self.peer_id,
+            listen_port: self.listen_port,
+        });
 
         self.torrents.insert(
             info_hash,
@@ -371,14 +399,38 @@ impl EngineRuntime {
         info!("qbit engine shut down cleanly");
     }
 
-    fn publish_snapshot(&self) {
+    fn publish_snapshot(&mut self, force: bool) {
+        let mut exited = Vec::new();
+        for (hash, entry) in &self.torrents {
+            if entry.handle.is_finished() {
+                warn!(%hash, "torrent actor exited unexpectedly; removing");
+                exited.push(*hash);
+            }
+        }
+        let had_exits = !exited.is_empty();
+        for hash in exited {
+            self.torrents.remove(&hash);
+            self.order.retain(|h| h != &hash);
+        }
+
+        let mut any_changed = force || had_exits;
+        for entry in self.torrents.values() {
+            if entry.snap_rx.has_changed().unwrap_or(false) {
+                any_changed = true;
+                break;
+            }
+        }
+        if !any_changed {
+            return;
+        }
+
         let mut torrents = Vec::with_capacity(self.order.len());
         let mut total_down_bps = 0u64;
         let mut total_up_bps = 0u64;
 
         for hash in &self.order {
-            if let Some(entry) = self.torrents.get(hash) {
-                let snap = entry.snap_rx.borrow().clone();
+            if let Some(entry) = self.torrents.get_mut(hash) {
+                let snap = entry.snap_rx.borrow_and_update().clone();
                 total_down_bps =
                     total_down_bps.saturating_add(snap.down_rate_bps);
                 total_up_bps = total_up_bps.saturating_add(snap.up_rate_bps);

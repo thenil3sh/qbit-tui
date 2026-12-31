@@ -12,19 +12,25 @@ pub struct Handshake([u8; 68]);
 
 impl Handshake {
     /// Returns raw handshaking template leaving `info_hash` bytes (`28..48`) zeroed.
-    fn raw() -> [u8; 68] {
+    fn raw(peer_id: peer::id::Id) -> [u8; 68] {
         let mut buffer = [0u8; 68];
         buffer[0] = 19;
         buffer[1..20].copy_from_slice(PROTOCOL_HEADER);
-        buffer[48..].copy_from_slice(&peer::ID);
+        buffer[48..].copy_from_slice(peer_id.as_bytes());
 
         buffer
     }
 
-    /// Builds a 68-byte `BitTorrent` handshake for `info_hash`.
+    /// Builds a 68-byte `BitTorrent` handshake for `info_hash` using the default process `peer_id`.
     #[must_use]
     pub fn new(info_hash: &InfoHash) -> Self {
-        let mut buffer = Self::raw();
+        Self::with_peer_id(info_hash, *peer::ID)
+    }
+
+    /// Builds a 68-byte `BitTorrent` handshake for `info_hash` and an explicit `peer_id`.
+    #[must_use]
+    pub fn with_peer_id(info_hash: &InfoHash, peer_id: peer::id::Id) -> Self {
+        let mut buffer = Self::raw(peer_id);
         buffer[28..48].copy_from_slice(info_hash.as_ref());
 
         Self(buffer)
@@ -91,7 +97,7 @@ impl From<&InfoHash> for Handshake {
 
 impl From<&[u8; 20]> for Handshake {
     fn from(info_hash: &[u8; 20]) -> Self {
-        let mut raw_buf = Self::raw();
+        let mut raw_buf = Self::raw(*peer::ID);
         raw_buf[28..48].copy_from_slice(info_hash);
         Self(raw_buf)
     }

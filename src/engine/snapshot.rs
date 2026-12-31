@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use crate::{peer::PeerWireFlags, torrent::InfoHash};
 
@@ -63,7 +63,7 @@ pub struct TorrentSnapshot {
     pub up_rate_bps: u64,
     pub status: TorrentStatus,
     pub piece_states: Vec<PieceVisualState>,
-    pub files: Vec<FileSnapshot>,
+    pub files: Arc<[FileSnapshot]>,
     pub peers: Vec<PeerSnapshot>,
 }
 

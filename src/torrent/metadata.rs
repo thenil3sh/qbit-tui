@@ -371,10 +371,7 @@ impl Metadata {
 impl Debug for Info {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let bytes = self.total_length();
-        let hi = u32::try_from(bytes >> 32).unwrap_or(0);
-        let lo = u32::try_from(bytes & u64::from(u32::MAX)).unwrap_or(0);
-        let mib = f64::from(hi).mul_add(4_294_967_296.0, f64::from(lo))
-            / (1024.0 * 1024.0);
+        let mib = crate::u64_to_f64(bytes) / (1024.0 * 1024.0);
         f.debug_struct("Info")
             .field("length", &format!("{bytes} bytes ({mib:.2} MiB)"))
             .field("name", &self.name)
