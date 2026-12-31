@@ -9,8 +9,8 @@ pub enum FileMode {
     Multiple { files: Vec<InfoFile> },
 }
 
-impl AsRef<FileMode> for FileMode {
-    fn as_ref(&self) -> &FileMode {
+impl AsRef<Self> for FileMode {
+    fn as_ref(&self) -> &Self {
         self
     }
 }

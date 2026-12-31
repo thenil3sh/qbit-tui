@@ -1,16 +1,17 @@
 use std::io;
-use tokio::sync::broadcast::error::SendError;
 
-use crate::torrent::commit;
+use crate::peer::bitfield;
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error("Base Directory couldn't be found")]
+    #[error("Base directory couldn't be found")]
     BaseDirectoryNotFound,
+    #[error("Invalid piece index {0}")]
+    InvalidPieceIndex(u32),
     #[error(transparent)]
-    SendErr(#[from] SendError<commit::Event>),
+    Bitfield(#[from] bitfield::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
