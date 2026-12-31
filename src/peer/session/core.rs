@@ -4,17 +4,14 @@ use std::{
 };
 
 use tokio::sync::{broadcast, mpsc};
-use tracing::warn;
 
 use crate::{
     peer::{
-        Bitfield, Connection, Message, PeerWireFlags, Piece,
+        Bitfield, Connection, PeerWireFlags, Piece,
         choking::{PeerMetrics, SessionCommand},
-        session,
     },
     torrent::{
-        self, CommitEvent, CommitJob, FileLayout, PiecePicker, commit,
-        info::NormalisedInfo,
+        self, CommitJob, FileLayout, PiecePicker, commit, info::NormalisedInfo,
     },
 };
 
@@ -148,54 +145,5 @@ impl Session {
 
     pub(crate) fn sync_metrics_flags(&self) {
         self.metrics.set_flags(self.flags);
-    }
-
-    pub(crate) async fn handle_commit_event(
-        &mut self,
-        event: commit::Event,
-    ) -> session::Result<()> {
-        match event {
-            CommitEvent::PieceCommit(index) => {
-                self.connection.send(Message::Have(index)).await?;
-                if let Some(piece) = self.current_piece.as_ref()
-                    && piece.index() == index
-                    && let Some(mut cancelled) = self.current_piece.take()
-                {
-                    self.current_piece_endgame = false;
-                    for (offset, length) in cancelled.drain_on_fly() {
-                        self.connection
-                            .send(Message::Cancel {
-                                index,
-                                offset,
-                                length,
-                            })
-                            .await?;
-                    }
-                }
-            }
-            CommitEvent::FailedCommit => {
-                warn!(peer = %self.connection.peer.ip, "committer reported a failed piece commit");
-            }
-        }
-        Ok(())
-    }
-
-    /// Repeatedly places piece block requests into the pipeline up to `Piece`'s capacity.
-    pub(crate) async fn pump_requests(&mut self) -> session::Result<()> {
-        if self.flags.is_choking() || !self.flags.am_interested() {
-            return Ok(());
-        }
-
-        let Some(ref mut current_piece) = self.current_piece else {
-            return Ok(());
-        };
-
-        while current_piece.can_request_more() {
-            let Some(piece_request) = current_piece.next_block() else {
-                break;
-            };
-            self.connection.send(piece_request).await?;
-        }
-        Ok(())
     }
 }

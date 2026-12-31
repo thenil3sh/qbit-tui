@@ -1,19 +1,12 @@
 use std::{
     collections::{HashSet, VecDeque},
-    sync::PoisonError,
     time::{Duration, Instant},
 };
 
 use bytes::{Bytes, BytesMut};
 use sha1::{Digest, Sha1};
 
-use crate::{
-    peer::{
-        Message, PeerSession as Session,
-        session::{self, piece},
-    },
-    torrent::CommitJob,
-};
+use crate::peer::{Message, session::piece};
 
 pub const DEFAULT_BLOCK_LEN: u32 = 16384;
 const PIPELINE_DEPTH: usize = 4;
@@ -35,27 +28,19 @@ impl Piece {
         let max_block_len = DEFAULT_BLOCK_LEN;
         let capacity =
             usize::try_from(piece_len.div_ceil(max_block_len)).unwrap_or(1);
-        let mut pending = VecDeque::with_capacity(capacity);
-
-        let mut offset = 0u32;
-        while offset < piece_len {
-            let len = max_block_len.min(piece_len - offset);
-            pending.push_back(Block::new(offset, len));
-            offset = offset.saturating_add(max_block_len);
-        }
-
         let buf_len = usize::try_from(piece_len).unwrap_or(0);
-        let buffer = BytesMut::zeroed(buf_len);
-        Self {
+        let mut piece = Self {
             index,
             len: piece_len,
             max_block_len,
-            pending,
+            pending: VecDeque::with_capacity(capacity),
             on_fly: HashSet::new(),
             received: HashSet::new(),
             oldest_req_at: None,
-            buffer,
-        }
+            buffer: BytesMut::zeroed(buf_len),
+        };
+        piece.rebuild_pending();
+        piece
     }
 
     #[must_use]
@@ -137,37 +122,7 @@ impl Piece {
         offset: u32,
         data: &[u8],
     ) -> piece::Result<()> {
-        if self.index != index {
-            return Err(Error::InvalidPieceIndex);
-        }
-        if offset >= self.len {
-            return Err(Error::InvalidBlockLength);
-        }
-        let expected_len = self.max_block_len.min(self.len - offset);
-
-        if self.received.contains(&offset) {
-            return Err(Error::DuplicateBlock {
-                index: self.index,
-                block: offset,
-            });
-        }
-        if !self.on_fly.contains(&offset) {
-            return Err(Error::UnexpectedBlock {
-                index: self.index,
-                block: offset,
-            });
-        }
-        let expected = usize::try_from(expected_len)
-            .map_err(|_| Error::InvalidBlockLength)?;
-        if data.len() != expected {
-            return Err(Error::InvalidBlockLength);
-        }
-
-        let start =
-            usize::try_from(offset).map_err(|_| Error::InvalidBlockLength)?;
-        let end = start
-            .checked_add(data.len())
-            .ok_or(Error::InvalidBlockLength)?;
+        let (start, end) = self.validate_block(index, offset, data.len())?;
         let dst = self
             .buffer
             .get_mut(start..end)
@@ -182,6 +137,46 @@ impl Piece {
             Some(Instant::now())
         };
         Ok(())
+    }
+
+    fn validate_block(
+        &self,
+        index: u32,
+        offset: u32,
+        data_len: usize,
+    ) -> piece::Result<(usize, usize)> {
+        if self.index != index {
+            return Err(Error::InvalidPieceIndex);
+        }
+        if offset >= self.len {
+            return Err(Error::InvalidBlockLength);
+        }
+        if self.received.contains(&offset) {
+            return Err(Error::DuplicateBlock {
+                index: self.index,
+                block: offset,
+            });
+        }
+        if !self.on_fly.contains(&offset) {
+            return Err(Error::UnexpectedBlock {
+                index: self.index,
+                block: offset,
+            });
+        }
+
+        let expected_len = self.max_block_len.min(self.len - offset);
+        let expected = usize::try_from(expected_len)
+            .map_err(|_| Error::InvalidBlockLength)?;
+        if data_len != expected {
+            return Err(Error::InvalidBlockLength);
+        }
+
+        let start =
+            usize::try_from(offset).map_err(|_| Error::InvalidBlockLength)?;
+        let end = start
+            .checked_add(data_len)
+            .ok_or(Error::InvalidBlockLength)?;
+        Ok((start, end))
     }
 
     pub fn rebuild_pending(&mut self) {
@@ -217,33 +212,6 @@ impl Piece {
         usize::try_from(self.total_blocks())
             .is_ok_and(|total| total == self.received.len())
             && self.on_fly.is_empty()
-    }
-}
-
-impl Session {
-    /// Forwards downloaded piece to committer, clearing `self.current_piece`
-    /// and marking the piece as pending commit in [`torrent::State`] so it cannot be
-    /// re-requested while disk writes are in flight.
-    pub(crate) async fn handle_completed_piece(
-        &mut self,
-    ) -> session::Result<()> {
-        let Some(piece) = self.current_piece.take() else {
-            return Ok(());
-        };
-        let index = piece.index();
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .mark_pending_commit(index);
-        let commit_job = CommitJob::from(piece);
-        if let Err(err) = self.commit_tx.send(commit_job).await {
-            self.state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear_pending_commit(index);
-            return Err(err.into());
-        }
-        Ok(())
     }
 }
 

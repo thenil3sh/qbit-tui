@@ -3,16 +3,40 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::{sync::broadcast::error::RecvError, time::MissedTickBehavior};
+use tokio::{
+    io,
+    sync::{broadcast::error::RecvError, mpsc},
+    time::MissedTickBehavior,
+};
+use tracing::warn;
 
-use crate::peer::{
-    Message, PeerSession as Session, Piece, SessionError as Error,
-    choking::SessionCommand, session,
+use crate::{
+    peer::{
+        Message, PeerSession as Session, Piece, SessionError as Error,
+        choking::SessionCommand, session,
+    },
+    torrent::{CommitEvent, commit},
 };
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(90);
 const PEER_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(120);
 const SNUB_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn next_coordinator_cmd(
+    cmd_rx: Option<&mut mpsc::Receiver<SessionCommand>>,
+) -> Option<SessionCommand> {
+    match cmd_rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_snub_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
+}
 
 impl Session {
     /// Runs the peer wire session loop until the peer disconnects, times out,
@@ -45,7 +69,7 @@ impl Session {
 
         let mut last_rx = Instant::now();
 
-        let result = 'session: loop {
+        let result = loop {
             let inactivity_deadline = last_rx
                 .checked_add(inactivity_timeout)
                 .unwrap_or_else(Instant::now);
@@ -54,79 +78,91 @@ impl Session {
                 .as_ref()
                 .and_then(|p| p.request_deadline(snub_timeout));
 
-            tokio::select! {
+            let step: session::Result<bool> = tokio::select! {
                 message = self.connection.read_message() => {
-                    let message = match message {
-                        Ok(m) => {
-                            last_rx = Instant::now();
-                            m
-                        }
-                        Err(err) => break 'session Err(err.into()),
-                    };
-                    let event = match self.handle_message(message) {
-                        Ok(ev) => ev,
-                        Err(err) => break 'session Err(err),
-                    };
-                    if let Err(err) = self.handle_event(event).await {
-                        break 'session Err(err);
-                    }
-                    if let Err(err) = self.drain_pending_uploads().await {
-                        break 'session Err(err);
-                    }
+                    self.process_wire_turn(message, &mut last_rx).await
                 }
                 commit = self.commit_rx.recv() => {
-                    match commit {
-                        Ok(ev) => {
-                            if let Err(err) = self.handle_commit_event(ev).await {
-                                break 'session Err(err);
-                            }
-                        }
-                        Err(RecvError::Lagged(_)) => {
-                            if let Err(err) = self.reconcile_lagged_commits().await {
-                                break 'session Err(err);
-                            }
-                        }
-                        Err(RecvError::Closed) => break 'session Ok(()),
-                    }
+                    self.process_commit_recv(commit).await
                 }
-                cmd = async {
-                    match self.cmd_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match self.handle_coordinator_cmd(cmd).await {
-                        Ok(true) => {}
-                        Ok(false) => break 'session Ok(()),
-                        Err(err) => break 'session Err(err),
-                    }
+                cmd = next_coordinator_cmd(self.cmd_rx.as_mut()) => {
+                    self.handle_coordinator_cmd(cmd).await
                 }
                 _ = keepalive.tick() => {
-                    if let Err(err) = self.connection.send(Message::KeepAlive).await {
-                        break 'session Err(err);
-                    }
+                    self.connection.send(Message::KeepAlive).await.map(|()| true)
                 }
                 () = tokio::time::sleep_until(inactivity_deadline.into()) => {
-                    break 'session Err(Error::TimeOut);
+                    Err(Error::TimeOut)
                 }
-                () = async {
-                    match snub_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    self.cancel_stalled_piece().await;
-                    break 'session Err(Error::TimeOut);
+                () = wait_snub_deadline(snub_deadline) => {
+                    let _ = self.cancel_stalled_piece().await;
+                    Err(Error::TimeOut)
                 }
-            }
+            };
 
+            match step {
+                Ok(true) => {}
+                Ok(false) => break Ok(()),
+                Err(err) => break Err(err),
+            }
             if let Err(err) = self.try_reschedule().await {
-                break 'session Err(err);
+                break Err(err);
             }
         };
 
         self.cleanup();
         result
+    }
+
+    async fn process_wire_turn(
+        &mut self,
+        res: io::Result<Message>,
+        last_rx: &mut Instant,
+    ) -> session::Result<bool> {
+        let message = res?;
+        *last_rx = Instant::now();
+        self.handle_message(message).await?;
+        self.drain_pending_uploads().await?;
+        Ok(true)
+    }
+
+    async fn process_commit_recv(
+        &mut self,
+        res: Result<commit::Event, RecvError>,
+    ) -> session::Result<bool> {
+        match res {
+            Ok(ev) => {
+                self.handle_commit_event(ev).await?;
+                Ok(true)
+            }
+            Err(RecvError::Lagged(_)) => {
+                self.reconcile_lagged_commits().await?;
+                Ok(true)
+            }
+            Err(RecvError::Closed) => Ok(false),
+        }
+    }
+
+    async fn handle_commit_event(
+        &mut self,
+        event: commit::Event,
+    ) -> session::Result<()> {
+        match event {
+            CommitEvent::PieceCommit(index) => {
+                self.connection.send(Message::Have(index)).await?;
+                if self
+                    .current_piece
+                    .as_ref()
+                    .is_some_and(|piece| piece.index() == index)
+                {
+                    self.cancel_current_piece().await?;
+                }
+            }
+            CommitEvent::FailedCommit => {
+                warn!(peer = %self.connection.peer.ip, "committer reported a failed piece commit");
+            }
+        }
+        Ok(())
     }
 
     async fn handle_coordinator_cmd(
@@ -149,20 +185,12 @@ impl Session {
                 Ok(true)
             }
             Some(SessionCommand::CancelPiece(index)) => {
-                if let Some(piece) = self.current_piece.as_ref()
-                    && piece.index() == index
-                    && let Some(mut cancelled) = self.current_piece.take()
+                if self
+                    .current_piece
+                    .as_ref()
+                    .is_some_and(|piece| piece.index() == index)
                 {
-                    self.current_piece_endgame = false;
-                    for (offset, length) in cancelled.drain_on_fly() {
-                        self.connection
-                            .send(Message::Cancel {
-                                index,
-                                offset,
-                                length,
-                            })
-                            .await?;
-                    }
+                    self.cancel_current_piece().await?;
                 }
                 Ok(true)
             }
@@ -170,27 +198,36 @@ impl Session {
         }
     }
 
-    async fn cancel_stalled_piece(&mut self) {
-        if let Some(mut stalled) = self.current_piece.take() {
-            let index = stalled.index();
-            if !self.current_piece_endgame {
-                self.state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove_in_flight(index);
-            }
-            self.current_piece_endgame = false;
-            for (offset, length) in stalled.drain_on_fly() {
-                let _ = self
-                    .connection
-                    .send(Message::Cancel {
-                        index,
-                        offset,
-                        length,
-                    })
-                    .await;
-            }
+    async fn cancel_stalled_piece(&mut self) -> session::Result<()> {
+        if let Some(piece) = self.release_current_piece() {
+            self.send_piece_cancels(piece).await?;
         }
+        Ok(())
+    }
+
+    async fn cancel_current_piece(&mut self) -> session::Result<()> {
+        let Some(piece) = self.current_piece.take() else {
+            return Ok(());
+        };
+        self.current_piece_endgame = false;
+        self.send_piece_cancels(piece).await
+    }
+
+    async fn send_piece_cancels(
+        &mut self,
+        mut piece: Piece,
+    ) -> session::Result<()> {
+        let index = piece.index();
+        for (offset, length) in piece.drain_on_fly() {
+            self.connection
+                .send(Message::Cancel {
+                    index,
+                    offset,
+                    length,
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn reconcile_lagged_commits(
@@ -202,33 +239,14 @@ impl Session {
                 .unwrap_or_else(PoisonError::into_inner)
                 .have_piece(piece.index())
         });
-        if should_cancel && let Some(mut cancelled) = self.current_piece.take()
-        {
-            let index = cancelled.index();
-            self.current_piece_endgame = false;
-            for (offset, length) in cancelled.drain_on_fly() {
-                self.connection
-                    .send(Message::Cancel {
-                        index,
-                        offset,
-                        length,
-                    })
-                    .await?;
-            }
+        if should_cancel {
+            self.cancel_current_piece().await?;
         }
         Ok(())
     }
 
     fn cleanup(&mut self) {
-        if let Some(piece) = self.current_piece.take()
-            && !self.current_piece_endgame
-        {
-            self.state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove_in_flight(piece.index());
-        }
-        self.current_piece_endgame = false;
+        let _ = self.release_current_piece();
         self.picker
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -237,23 +255,7 @@ impl Session {
 
     /// Reconciles interest state, reserves a piece when unchoked, and pipelines requests.
     async fn try_reschedule(&mut self) -> session::Result<()> {
-        let should_be = self.should_be_interested();
-        if !should_be {
-            if self.flags.am_interested() {
-                self.flags.set_am_interested(false);
-                self.sync_metrics_flags();
-                self.connection.send(Message::NotInterested).await?;
-            }
-            return Ok(());
-        }
-
-        if !self.flags.am_interested() {
-            self.flags.set_am_interested(true);
-            self.sync_metrics_flags();
-            self.connection.send(Message::Interested).await?;
-        }
-
-        if self.flags.is_choking() {
+        if !self.reconcile_interest().await? || self.flags.is_choking() {
             return Ok(());
         }
 
@@ -265,7 +267,36 @@ impl Session {
             self.current_piece_endgame = is_endgame;
         }
 
-        self.pump_requests().await?;
+        self.pump_requests().await
+    }
+
+    async fn pump_requests(&mut self) -> session::Result<()> {
+        if self.flags.is_choking() || !self.flags.am_interested() {
+            return Ok(());
+        }
+        let Some(ref mut current_piece) = self.current_piece else {
+            return Ok(());
+        };
+        while current_piece.can_request_more() {
+            let Some(piece_request) = current_piece.next_block() else {
+                break;
+            };
+            self.connection.send(piece_request).await?;
+        }
         Ok(())
+    }
+
+    async fn reconcile_interest(&mut self) -> session::Result<bool> {
+        let should_be = self.should_be_interested();
+        if should_be && !self.flags.am_interested() {
+            self.flags.set_am_interested(true);
+            self.sync_metrics_flags();
+            self.connection.send(Message::Interested).await?;
+        } else if !should_be && self.flags.am_interested() {
+            self.flags.set_am_interested(false);
+            self.sync_metrics_flags();
+            self.connection.send(Message::NotInterested).await?;
+        }
+        Ok(should_be)
     }
 }

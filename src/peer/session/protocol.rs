@@ -5,60 +5,48 @@ use tracing::{debug, trace, warn};
 
 use crate::{
     peer::{
-        Message, PeerSession as Session, SessionError as Error,
-        session::{self, ChokingMode, Event, core::UploadRequest},
+        Message, PeerSession as Session, Piece, SessionError as Error,
+        session::{self, ChokingMode, core::UploadRequest},
     },
-    torrent::storage::read_block,
+    torrent::{CommitJob, storage::read_block},
 };
 
 const MAX_PENDING_UPLOADS: usize = 64;
 const MAX_BAD_PIECE_STRIKES: u8 = 3;
 
 impl Session {
-    pub(crate) async fn handle_event(
+    pub(crate) async fn handle_message(
         &mut self,
-        event: Event,
+        message: Message,
     ) -> session::Result<()> {
-        match event {
-            Event::BitFieldUpdated
-            | Event::UnchokedMe
-            | Event::Have
-            | Event::KeepAlive => {
-                // Interest, piece reservation, and request pipelining are handled
-                // uniformly by `try_reschedule()` after every event.
+        match message {
+            Message::Bitfield(bytes) => self.on_peer_bitfield(&bytes),
+            Message::Have(index) => self.on_peer_have(index),
+            Message::Choke => {
+                self.handle_choked_me();
+                Ok(())
             }
-            Event::PieceReceived {
-                index,
-                offset,
-                data,
-            } => self.handle_piece(index, offset, data).await?,
-            Event::PeerInterested => {
-                if self.choking_mode == ChokingMode::AutoUnchoke
-                    && self.flags.am_choking()
-                {
-                    self.flags.set_am_choking(false);
-                    self.sync_metrics_flags();
-                    self.connection.send(Message::Unchoke).await?;
-                }
+            Message::Unchoke => {
+                self.flags.set_is_choking(false);
+                self.sync_metrics_flags();
+                Ok(())
             }
-            Event::PeerNotInterested => {
+            Message::Interested => self.on_peer_interested().await,
+            Message::NotInterested => {
+                self.flags.set_is_interested(false);
+                self.sync_metrics_flags();
                 self.pending_uploads.clear();
+                Ok(())
             }
-            Event::ChokedMe => self.handle_choked_me(),
-            Event::PieceRequested {
+            Message::Request {
                 index,
                 offset,
                 length,
             } => {
-                if self.pending_uploads.len() < MAX_PENDING_UPLOADS {
-                    self.pending_uploads.push_back(UploadRequest {
-                        index,
-                        offset,
-                        length,
-                    });
-                }
+                self.on_piece_request(index, offset, length);
+                Ok(())
             }
-            Event::PieceCancelled {
+            Message::Cancel {
                 index,
                 offset,
                 length,
@@ -68,12 +56,70 @@ impl Session {
                         && req.offset == offset
                         && req.length == length)
                 });
+                Ok(())
             }
-            Event::Ignore => {
-                trace!(peer = %self.connection.peer.ip, "ignoring invalid or unservable peer request");
-            }
+            Message::Piece {
+                index,
+                offset,
+                data,
+            } => self.handle_piece(index, offset, data).await,
+            Message::KeepAlive => Ok(()),
+        }
+    }
+
+    fn on_peer_bitfield(&mut self, bytes: &[u8]) -> session::Result<()> {
+        let old_bf =
+            (!self.bit_field.is_empty()).then(|| self.bit_field.clone());
+        self.bit_field
+            .update_from_peer(bytes)
+            .map_err(|_| Error::ProtocolViolation)?;
+        let mut picker =
+            self.picker.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prev) = old_bf {
+            picker.on_peer_disconnect(&prev);
+        }
+        picker.on_peer_bitfield(&self.bit_field);
+        drop(picker);
+        Ok(())
+    }
+
+    fn on_peer_have(&mut self, index: u32) -> session::Result<()> {
+        let was_set = self.update_bitfield(index)?;
+        if !was_set {
+            self.picker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .on_peer_have(index);
         }
         Ok(())
+    }
+
+    async fn on_peer_interested(&mut self) -> session::Result<()> {
+        self.flags.set_is_interested(true);
+        if self.choking_mode == ChokingMode::AutoUnchoke
+            && self.flags.am_choking()
+        {
+            self.flags.set_am_choking(false);
+            self.sync_metrics_flags();
+            self.connection.send(Message::Unchoke).await?;
+        } else {
+            self.sync_metrics_flags();
+        }
+        Ok(())
+    }
+
+    fn on_piece_request(&mut self, index: u32, offset: u32, length: u32) {
+        if !self.is_valid_block(index, offset, length) {
+            trace!(peer = %self.connection.peer.ip, "ignoring invalid or unservable peer request");
+            return;
+        }
+        if self.pending_uploads.len() < MAX_PENDING_UPLOADS {
+            self.pending_uploads.push_back(UploadRequest {
+                index,
+                offset,
+                length,
+            });
+        }
     }
 
     pub(crate) async fn send_bitfield(&mut self) -> session::Result<()> {
@@ -98,55 +144,66 @@ impl Session {
             return Ok(());
         }
         while let Some(req) = self.pending_uploads.pop_front() {
-            if !self.is_valid_block(req.index, req.offset, req.length) {
-                continue;
-            }
-            match read_block(
-                &self.torrent_info,
-                &self.file_layout,
-                req.index,
-                req.offset,
-                req.length,
-            )
-            .await
-            {
-                Ok(data) => {
-                    let len = u64::try_from(data.len()).unwrap_or(0);
-                    self.connection
-                        .send(Message::Piece {
-                            index: req.index,
-                            offset: req.offset,
-                            data,
-                        })
-                        .await?;
-                    self.metrics.add_uploaded(len);
-                }
-                Err(err) => {
-                    warn!(
-                        peer = %self.connection.peer.ip,
-                        index = req.index,
-                        offset = req.offset,
-                        error = %err,
-                        "failed reading block for upload"
-                    );
-                }
+            if self.is_valid_block(req.index, req.offset, req.length) {
+                self.serve_upload_request(req).await?;
             }
         }
         Ok(())
     }
 
+    async fn serve_upload_request(
+        &mut self,
+        req: UploadRequest,
+    ) -> session::Result<()> {
+        match read_block(
+            &self.torrent_info,
+            &self.file_layout,
+            req.index,
+            req.offset,
+            req.length,
+        )
+        .await
+        {
+            Ok(data) => {
+                let len = u64::try_from(data.len()).unwrap_or(0);
+                self.connection
+                    .send(Message::Piece {
+                        index: req.index,
+                        offset: req.offset,
+                        data,
+                    })
+                    .await?;
+                self.metrics.add_uploaded(len);
+            }
+            Err(err) => {
+                warn!(
+                    peer = %self.connection.peer.ip,
+                    index = req.index,
+                    offset = req.offset,
+                    error = %err,
+                    "failed reading block for upload"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_current_piece(&mut self) -> Option<Piece> {
+        let piece = self.current_piece.take()?;
+        if !self.current_piece_endgame {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove_in_flight(piece.index());
+        }
+        self.current_piece_endgame = false;
+        Some(piece)
+    }
+
     fn handle_choked_me(&mut self) {
         self.flags.set_is_choking(true);
         self.sync_metrics_flags();
-        if let Some(piece) = self.current_piece.take() {
-            if !self.current_piece_endgame {
-                self.state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove_in_flight(piece.index());
-            }
-            self.current_piece_endgame = false;
-        }
+        let _ = self.release_current_piece();
     }
 
     async fn handle_piece(
@@ -178,125 +235,58 @@ impl Session {
         }
 
         if piece.is_complete() {
-            let valid = self
-                .torrent_info
-                .piece_hash(index)
-                .is_some_and(|expected| piece.verify_hash(expected));
-
-            if valid {
-                debug!(peer = %self.connection.peer.ip, index, "verified downloaded piece");
-                self.current_piece_endgame = false;
-                self.handle_completed_piece().await?;
-            } else {
-                warn!(peer = %self.connection.peer.ip, index, "piece SHA-1 verification failed");
-                let _ = self.current_piece.take();
-                if !self.current_piece_endgame {
-                    self.state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove_in_flight(index);
-                }
-                self.current_piece_endgame = false;
-                self.bad_piece_strikes =
-                    self.bad_piece_strikes.saturating_add(1);
-                if self.bad_piece_strikes >= MAX_BAD_PIECE_STRIKES {
-                    return Err(Error::ProtocolViolation);
-                }
-            }
+            self.verify_and_commit_piece(index).await?;
         }
         Ok(())
     }
 
-    pub(crate) fn handle_message(
+    async fn verify_and_commit_piece(
         &mut self,
-        message: Message,
-    ) -> session::Result<Event> {
-        match message {
-            Message::Bitfield(x) => {
-                let had_bits = !self.bit_field.is_empty();
-                let old_bf = if had_bits {
-                    Some(self.bit_field.clone())
-                } else {
-                    None
-                };
-                self.bit_field
-                    .update_from_peer(&x)
-                    .map_err(|_| Error::ProtocolViolation)?;
-                {
-                    let mut picker = self
-                        .picker
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if let Some(prev) = old_bf {
-                        picker.on_peer_disconnect(&prev);
-                    }
-                    picker.on_peer_bitfield(&self.bit_field);
-                }
-                Ok(Event::BitFieldUpdated)
-            }
-            Message::Choke => {
-                self.flags.set_is_choking(true);
-                self.sync_metrics_flags();
-                Ok(Event::ChokedMe)
-            }
-            Message::Unchoke => {
-                self.flags.set_is_choking(false);
-                self.sync_metrics_flags();
-                Ok(Event::UnchokedMe)
-            }
-            Message::Request {
-                index,
-                offset,
-                length,
-            } => {
-                if !self.is_valid_block(index, offset, length) {
-                    return Ok(Event::Ignore);
-                }
-                Ok(Event::PieceRequested {
-                    index,
-                    offset,
-                    length,
-                })
-            }
-            Message::Cancel {
-                index,
-                offset,
-                length,
-            } => Ok(Event::PieceCancelled {
-                index,
-                offset,
-                length,
-            }),
-            Message::Have(x) => {
-                let was_set = self.update_bitfield(x)?;
-                if !was_set {
-                    self.picker
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .on_peer_have(x);
-                }
-                Ok(Event::Have)
-            }
-            Message::Interested => {
-                self.flags.set_is_interested(true);
-                self.sync_metrics_flags();
-                Ok(Event::PeerInterested)
-            }
-            Message::Piece {
-                index,
-                offset,
-                data,
-            } => Ok(Event::PieceReceived {
-                index,
-                offset,
-                data,
-            }),
-            Message::KeepAlive => Ok(Event::KeepAlive),
-            Message::NotInterested => {
-                self.flags.set_is_interested(false);
-                self.sync_metrics_flags();
-                Ok(Event::PeerNotInterested)
-            }
+        index: u32,
+    ) -> session::Result<()> {
+        let valid = self
+            .current_piece
+            .as_ref()
+            .zip(self.torrent_info.piece_hash(index))
+            .is_some_and(|(piece, expected)| piece.verify_hash(expected));
+
+        if valid {
+            debug!(peer = %self.connection.peer.ip, index, "verified downloaded piece");
+            self.current_piece_endgame = false;
+            return self.handle_completed_piece().await;
         }
+
+        warn!(peer = %self.connection.peer.ip, index, "piece SHA-1 verification failed");
+        let _ = self.release_current_piece();
+        self.bad_piece_strikes = self.bad_piece_strikes.saturating_add(1);
+        if self.bad_piece_strikes >= MAX_BAD_PIECE_STRIKES {
+            return Err(Error::ProtocolViolation);
+        }
+        Ok(())
+    }
+
+    /// Forwards downloaded piece to committer, clearing `self.current_piece`
+    /// and marking the piece as pending commit in [`torrent::State`] so it cannot be
+    /// re-requested while disk writes are in flight.
+    pub(crate) async fn handle_completed_piece(
+        &mut self,
+    ) -> session::Result<()> {
+        let Some(piece) = self.current_piece.take() else {
+            return Ok(());
+        };
+        let index = piece.index();
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mark_pending_commit(index);
+        let commit_job = CommitJob::from(piece);
+        if let Err(err) = self.commit_tx.send(commit_job).await {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear_pending_commit(index);
+            return Err(err.into());
+        }
+        Ok(())
     }
 }

@@ -328,6 +328,26 @@ impl ChokeCoordinator {
         self.peers.values().map(|p| p.metrics.clone()).collect()
     }
 
+    /// Returns `true` if any active session is registered with `peer_id`.
+    #[must_use]
+    pub fn has_peer_id(&self, peer_id: Id) -> bool {
+        self.peers
+            .values()
+            .any(|p| p.metrics.peer_id == Some(peer_id))
+    }
+
+    /// Sums cumulative `(downloaded_bytes, uploaded_bytes)` across all active sessions
+    /// without allocating a snapshot vector.
+    #[must_use]
+    pub fn total_active_bytes(&self) -> (u64, u64) {
+        self.peers.values().fold((0u64, 0u64), |(down, up), peer| {
+            (
+                down.saturating_add(peer.metrics.downloaded_bytes()),
+                up.saturating_add(peer.metrics.uploaded_bytes()),
+            )
+        })
+    }
+
     /// Recomputes smoothed throughput rates for all registered peers over `elapsed`.
     pub fn sample_rates(&self, elapsed: Duration) {
         for peer in self.peers.values() {
@@ -371,6 +391,22 @@ impl ChokeCoordinator {
     /// 3rd call (30 seconds). When `advance_round` is `false` (idle-slot fill), preserves the
     /// current optimistic timer cadence unless the optimistic slot became empty/uninterested.
     pub fn evaluate(&mut self, is_seeding: bool, advance_round: bool) {
+        let interested = self.interested_peers_by_rate(is_seeding);
+        let mut unchoked_set: HashSet<u64> = interested
+            .iter()
+            .take(self.max_unchoked)
+            .map(|(id, _)| *id)
+            .collect();
+
+        self.update_optimistic_peer(&interested, &unchoked_set, advance_round);
+        if let Some(opt_id) = self.optimistic_peer {
+            unchoked_set.insert(opt_id);
+        }
+
+        self.apply_choking_decisions(&unchoked_set);
+    }
+
+    fn interested_peers_by_rate(&self, is_seeding: bool) -> Vec<(u64, u64)> {
         let mut interested: Vec<(u64, u64)> = self
             .peers
             .iter()
@@ -387,13 +423,15 @@ impl ChokeCoordinator {
 
         // Sort descending by throughput, breaking ties deterministically by session id.
         interested.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        interested
+    }
 
-        let mut unchoked_set: HashSet<u64> = interested
-            .iter()
-            .take(self.max_unchoked)
-            .map(|(id, _)| *id)
-            .collect();
-
+    fn update_optimistic_peer(
+        &mut self,
+        interested: &[(u64, u64)],
+        regular_unchoked: &HashSet<u64>,
+        advance_round: bool,
+    ) {
         let optimistic_invalid = self.optimistic_peer.is_none_or(|opt_id| {
             !self
                 .peers
@@ -409,32 +447,31 @@ impl ChokeCoordinator {
             optimistic_invalid
         };
 
-        if rotate_optimistic {
-            let remaining: Vec<u64> = interested
-                .iter()
-                .map(|(id, _)| *id)
-                .filter(|id| !unchoked_set.contains(id))
-                .collect();
-            if remaining.is_empty() {
-                self.optimistic_peer = None;
-            } else if let Some(&chosen) =
-                remaining.get(self.optimistic_cursor % remaining.len())
-            {
-                self.optimistic_cursor = self.optimistic_cursor.wrapping_add(1);
-                self.optimistic_peer = Some(chosen);
-            }
+        if !rotate_optimistic {
+            return;
         }
 
-        if let Some(opt_id) = self.optimistic_peer {
-            unchoked_set.insert(opt_id);
+        let remaining: Vec<u64> = interested
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !regular_unchoked.contains(id))
+            .collect();
+        if remaining.is_empty() {
+            self.optimistic_peer = None;
+        } else if let Some(&chosen) =
+            remaining.get(self.optimistic_cursor % remaining.len())
+        {
+            self.optimistic_cursor = self.optimistic_cursor.wrapping_add(1);
+            self.optimistic_peer = Some(chosen);
         }
+    }
 
+    fn apply_choking_decisions(&self, unchoked_set: &HashSet<u64>) {
         for (&id, peer) in &self.peers {
             let should_unchoke =
                 unchoked_set.contains(&id) && peer.metrics.is_interested();
             let should_choke = !should_unchoke;
-            let currently_choking = peer.metrics.am_choking();
-            if currently_choking != should_choke {
+            if peer.metrics.am_choking() != should_choke {
                 let _ =
                     peer.tx.try_send(SessionCommand::SetChoking(should_choke));
             }

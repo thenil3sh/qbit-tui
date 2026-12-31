@@ -1,6 +1,5 @@
 mod core;
 mod error;
-mod event;
 pub(crate) mod interest;
 mod piece;
 mod protocol;
@@ -8,7 +7,6 @@ mod runtime;
 
 pub use core::{ChokingMode, CoordinatorHandles, Session, SessionContext};
 pub use error::{Error, Result};
-pub(crate) use event::Event;
 pub(crate) use piece::Piece;
 
 #[cfg(test)]
