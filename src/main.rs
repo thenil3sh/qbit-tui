@@ -1,126 +1,221 @@
-use std::io;
+mod ui;
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
-use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
-    style::Stylize,
-    symbols::border,
-    text::{Line, Text},
-    widgets::{Block, Paragraph, Widget},
-    DefaultTerminal, Frame,
+use std::time::Duration;
+
+use clap::Parser;
+use crossterm::event::EventStream;
+use futures::StreamExt;
+use qbit::{
+    cli::Cli,
+    engine::{Engine, EngineHandle, TorrentStatus},
+};
+use ratatui::{DefaultTerminal, widgets::Widget};
+use tokio::{io, signal, time::MissedTickBehavior};
+use tracing::{error, info, warn};
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+use crate::ui::{
+    app::{App, UiAction, format_bytes, format_rate},
+    log_layer::{LogBuffer, TuiLogLayer},
 };
 
-fn main() -> io::Result<()> {
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let config = cli.to_engine_config();
+
+    if cli.headless {
+        init_headless_tracing();
+        let engine = Engine::start(config).await?;
+        for path in &cli.torrents {
+            if let Err(err) = engine.add_torrent_file(path).await {
+                error!(path = %path.display(), error = %err, "failed to load torrent");
+            }
+        }
+        run_headless(engine, !cli.torrents.is_empty()).await;
+        return Ok(());
+    }
+
+    let logs = LogBuffer::new();
+    init_tui_tracing(logs.clone());
+
+    let engine = Engine::start(config).await?;
+    let mut app = App::new(logs);
+    for path in &cli.torrents {
+        if let Err(err) = engine.add_torrent_file(path).await {
+            warn!(path = %path.display(), error = %err, "failed to load torrent from CLI");
+        }
+    }
+
     let mut terminal = ratatui::init();
-    let app_default = App::default().run(&mut terminal);
+    let res = run_tui(&mut terminal, &engine, &mut app).await;
     ratatui::restore();
-    app_default
+    engine.shutdown().await;
+    res
 }
 
-#[derive(Default, Debug)]
-struct App {
-    count : u8,
-    quitting : bool,
+fn init_headless_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .try_init();
 }
 
-impl App {
-    fn run(&mut self, terminal : &mut DefaultTerminal) -> io::Result<()> {
-        while !self.quitting {
-            terminal.draw(|f| self.draw(f))?;
-            self.handle_events()?;
+fn init_tui_tracing(buffer: LogBuffer) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(TuiLogLayer::new(buffer))
+        .try_init();
+}
+
+async fn shutdown_signal() -> io::Result<()> {
+    let ctrl_c = signal::ctrl_c();
+
+    #[cfg(unix)]
+    let term = async {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut sig = signal(SignalKind::terminate())?;
+        let _ = sig.recv().await;
+        Ok::<(), io::Error>(())
+    };
+
+    #[cfg(not(unix))]
+    let term = async {
+        std::future::pending::<()>().await;
+        Ok::<(), io::Error>(())
+    };
+
+    tokio::select! {
+        res = ctrl_c => res,
+        res = term => res,
+    }
+}
+
+async fn run_headless(engine: EngineHandle, exit_when_all_completed: bool) {
+    let mut snap_rx = engine.subscribe();
+    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = shutdown_signal() => {
+                info!("received termination signal; shutting down");
+                break;
+            }
+            _ = ticker.tick() => {
+                let snap = snap_rx.borrow_and_update().clone();
+                for t in &snap.torrents {
+                    println!(
+                        "[{}] {} {:5.1}% ({}/{}) | {} | ↓ {} ↑ {} | peers: {}",
+                        t.status.label(),
+                        t.name,
+                        t.progress_ratio() * 100.0,
+                        t.completed_pieces,
+                        t.num_pieces,
+                        format_bytes(t.total_length),
+                        format_rate(t.down_rate_bps),
+                        format_rate(t.up_rate_bps),
+                        t.peers.len(),
+                    );
+                }
+
+                if exit_when_all_completed
+                    && !snap.torrents.is_empty()
+                    && snap.torrents.iter().all(|t| t.status == TorrentStatus::Completed)
+                {
+                    info!("all torrents completed");
+                    break;
+                }
+            }
         }
-        Ok(())
     }
 
-    fn exit(&mut self) {
-        self.quitting = true;
-    }
-
-    fn decrease(&mut self) {
-        self.count -= 1;
-    }
-
-    fn increase(&mut self) {
-        self.count += 1;
-    }
-    fn draw(&mut self, frame : &mut Frame) {
-        frame.render_widget(self, frame.area());
-    }
-
-    fn handle_events(&mut self) -> io::Result<()> {
-        match event::read()? {
-            Event::Key(key_event) if key_event.kind == KeyEventKind::Press => self.handle_key_event(key_event),
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn handle_key_event(&mut self, key_event: KeyEvent) {
-        match key_event.code {
-            KeyCode::Char('q') | KeyCode::Char('Q') => self.quitting = true,
-            KeyCode::Left => self.decrease(),
-            KeyCode::Right => self.increase(),
-            _ => {}
-        }
-    }
+    engine.shutdown().await;
 }
 
-impl Widget for &mut App {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        let title = Line::from(" Counter App Tutorial ".bold());
-        let instructions = Line::from(vec![
-            " Decrement ".into(),
-            "<Left>".blue().bold(),
-            " Increment ".into(),
-            "<Right>".blue().bold(),
-            " Quit ".into(),
-            "<Q> ".blue().bold(),
-        ]);
-        let block = Block::bordered()
-            .title(title.centered())
-            .title_bottom(instructions.centered())
-            .border_set(border::THICK);
+async fn run_tui(
+    terminal: &mut DefaultTerminal,
+    engine: &EngineHandle,
+    app: &mut App,
+) -> anyhow::Result<()> {
+    let mut event_stream = EventStream::new();
+    let mut snap_rx = engine.subscribe();
+    let mut snap_closed = false;
+    app.update_snapshot(snap_rx.borrow_and_update().clone());
 
-        let counter_text = Text::from(vec![Line::from(vec![
-            "Value: ".into(),
-            self.count.to_string().yellow(),
-        ])]);
+    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut needs_render = true;
 
-        Paragraph::new(counter_text)
-            .centered()
-            .block(block)
-            .render(area, buf);
+    while !app.should_quit {
+        if needs_render {
+            terminal.draw(|f| app.render(f.area(), f.buffer_mut()))?;
+            needs_render = false;
+        }
+
+        tokio::select! {
+            _ = shutdown_signal() => {
+                app.should_quit = true;
+            }
+            maybe_ev = event_stream.next() => {
+                match maybe_ev {
+                    Some(Ok(ev)) => {
+                        app.handle_event(&ev);
+                        dispatch_actions(engine, app).await;
+                        needs_render = true;
+                    }
+                    Some(Err(err)) => return Err(err.into()),
+                    None => break,
+                }
+            }
+            changed = snap_rx.changed(), if !snap_closed => {
+                if changed.is_ok() {
+                    app.update_snapshot(snap_rx.borrow_and_update().clone());
+                    needs_render = true;
+                } else {
+                    snap_closed = true;
+                }
+            }
+            _ = ticker.tick() => {
+                needs_render = true;
+            }
+        }
     }
+
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ratatui::style::Style;
-
-    #[test]
-    fn render() {
-        let mut app = App::default();
-        let mut buf = Buffer::empty(Rect::new(0, 0, 50, 4));
-
-        app.render(buf.area, &mut buf);
-
-        let mut expected = Buffer::with_lines(vec![
-            "┏━━━━━━━━━━━━━ Counter App Tutorial ━━━━━━━━━━━━━┓",
-            "┃                    Value: 0                    ┃",
-            "┃                                                ┃",
-            "┗━ Decrement <Left> Increment <Right> Quit <Q> ━━┛",
-        ]);
-        let title_style = Style::new().bold();
-        let counter_style = Style::new().yellow();
-        let key_style = Style::new().blue().bold();
-        expected.set_style(Rect::new(14, 0, 22, 1), title_style);
-        expected.set_style(Rect::new(28, 1, 1, 1), counter_style);
-        expected.set_style(Rect::new(13, 3, 6, 1), key_style);
-        expected.set_style(Rect::new(30, 3, 7, 1), key_style);
-        expected.set_style(Rect::new(43, 3, 4, 1), key_style);
-
-        assert_eq!(buf, expected);
+async fn dispatch_actions(engine: &EngineHandle, app: &mut App) {
+    for action in app.take_actions() {
+        match action {
+            UiAction::TogglePause {
+                info_hash,
+                is_paused,
+            } => {
+                let res = if is_paused {
+                    engine.resume(info_hash).await
+                } else {
+                    engine.pause(info_hash).await
+                };
+                if let Err(err) = res {
+                    warn!(%info_hash, error = %err, "toggle pause failed");
+                }
+            }
+            UiAction::Recheck(info_hash) => {
+                if let Err(err) = engine.recheck(info_hash).await {
+                    warn!(%info_hash, error = %err, "recheck failed");
+                }
+            }
+            UiAction::AddTorrent(path) => {
+                if let Err(err) = engine.add_torrent_file(&path).await {
+                    app.set_add_error(err.to_string());
+                } else {
+                    app.close_add_modal();
+                }
+            }
+        }
     }
 }
