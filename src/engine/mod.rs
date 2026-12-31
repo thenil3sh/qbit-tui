@@ -179,8 +179,8 @@ impl Engine {
     /// # Errors
     /// Returns [`Error::Io`] if binding both the configured port and ephemeral fallback port fails.
     pub async fn start(config: EngineConfig) -> Result<EngineHandle> {
-        let listener = Self::bind_listener(config.listen_port).await?;
-        let listen_port = listener.local_addr()?.port();
+        let (v6_listener, v4_listener, listen_port) =
+            Self::bind_listeners(config.listen_port).await?;
         info!(listen_port, output_dir = %config.output_dir.display(), "qbit engine listening");
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
@@ -195,7 +195,8 @@ impl Engine {
             config,
             peer_id: PeerId::generate(),
             listen_port,
-            listener,
+            v6_listener,
+            v4_listener,
             cmd_rx,
             snapshot_tx,
             torrents: HashMap::new(),
@@ -210,19 +211,37 @@ impl Engine {
         })
     }
 
-    async fn bind_listener(port: u16) -> Result<TcpListener> {
-        match TcpListener::bind(("0.0.0.0", port)).await {
-            Ok(l) => Ok(l),
+    async fn bind_listeners(
+        port: u16,
+    ) -> Result<(Option<TcpListener>, Option<TcpListener>, u16)> {
+        match Self::try_bind_port(port).await {
+            Ok(bound) => Ok(bound),
             Err(err) if port != 0 => {
                 warn!(
                     port,
                     error = %err,
                     "requested listen port unavailable; falling back to ephemeral port"
                 );
-                Ok(TcpListener::bind(("0.0.0.0", 0)).await?)
+                Self::try_bind_port(0).await
             }
-            Err(err) => Err(err.into()),
+            Err(err) => Err(err),
         }
+    }
+
+    async fn try_bind_port(
+        port: u16,
+    ) -> Result<(Option<TcpListener>, Option<TcpListener>, u16)> {
+        if let Ok(v6) = TcpListener::bind(("::", port)).await {
+            let bound_port = v6.local_addr()?.port();
+            // On dual-stack Linux (IPV6_V6ONLY=0) binding 0.0.0.0 on the same port fails with
+            // EADDRINUSE because `v6` already accepts IPv4; on IPV6_V6ONLY=1 OSes both bind cleanly.
+            let v4 = TcpListener::bind(("0.0.0.0", bound_port)).await.ok();
+            return Ok((Some(v6), v4, bound_port));
+        }
+
+        let v4 = TcpListener::bind(("0.0.0.0", port)).await?;
+        let bound_port = v4.local_addr()?.port();
+        Ok((None, Some(v4), bound_port))
     }
 }
 
@@ -230,11 +249,27 @@ struct EngineRuntime {
     config: EngineConfig,
     peer_id: PeerId,
     listen_port: u16,
-    listener: TcpListener,
+    v6_listener: Option<TcpListener>,
+    v4_listener: Option<TcpListener>,
     cmd_rx: mpsc::Receiver<EngineCommand>,
     snapshot_tx: watch::Sender<ClientSnapshot>,
     torrents: HashMap<InfoHash, ManagedTorrent>,
     order: Vec<InfoHash>,
+}
+
+async fn accept_next(
+    v4: Option<&TcpListener>,
+    v6: Option<&TcpListener>,
+) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    match (v4, v6) {
+        (Some(l4), Some(l6)) => tokio::select! {
+            res = l4.accept() => res,
+            res = l6.accept() => res,
+        },
+        (Some(l4), None) => l4.accept().await,
+        (None, Some(l6)) => l6.accept().await,
+        (None, None) => std::future::pending().await,
+    }
 }
 
 impl EngineRuntime {
@@ -251,7 +286,7 @@ impl EngineRuntime {
                         break;
                     }
                 }
-                accept_res = self.listener.accept() => {
+                accept_res = accept_next(self.v4_listener.as_ref(), self.v6_listener.as_ref()) => {
                     if let Ok((sock, addr)) = accept_res {
                         let tx = inbound_tx.clone();
                         tokio::spawn(Self::handle_inbound(sock, addr, tx));
@@ -340,12 +375,8 @@ impl EngineRuntime {
         addr: SocketAddr,
         tx: mpsc::Sender<(InfoHash, Connection)>,
     ) {
-        let ipv4 = match addr.ip() {
-            std::net::IpAddr::V4(v4) => v4,
-            std::net::IpAddr::V6(_) => return,
-        };
-        let mut conn =
-            Connection::from_stream(Peer::new(ipv4, addr.port()), sock);
+        let peer = Peer::new(addr.ip().to_canonical(), addr.port());
+        let mut conn = Connection::from_stream(peer, sock);
         match conn.read_inbound_handshake().await {
             Ok((info_hash, _)) => {
                 let _ = tx.send((info_hash, conn)).await;
@@ -868,5 +899,182 @@ mod tests {
                 None => env::remove_var("XDG_STATE_HOME"),
             }
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn engine_end_to_end_seeder_to_leecher_over_ipv6_peers6() {
+        let Ok(tracker_listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let tracker_port = tracker_listener.local_addr().unwrap().port();
+
+        let seeder_state_dir = TempDir::new().unwrap();
+        let leecher_state_dir = TempDir::new().unwrap();
+        let seeder_out = TempDir::new().unwrap();
+        let leecher_out = TempDir::new().unwrap();
+
+        let payload: Vec<u8> = (0..24_000u32)
+            .map(|i| u8::try_from((i * 11) % 251).unwrap())
+            .collect();
+        let filename = "ipv6_test.bin";
+        fs::write(seeder_out.path().join(filename), &payload)
+            .await
+            .unwrap();
+
+        let old_state = env::var_os("XDG_STATE_HOME");
+        unsafe {
+            env::set_var("XDG_STATE_HOME", seeder_state_dir.path());
+        }
+
+        let dummy_torrent = build_single_torrent_bytes(
+            "http://[::1]:9/announce",
+            filename,
+            16_384,
+            &payload,
+        );
+        let seeder_meta = Metadata::from_bytes(&dummy_torrent).unwrap();
+        let seeder_engine = Engine::start(EngineConfig {
+            output_dir: seeder_out.path().to_path_buf(),
+            listen_port: 0,
+            max_peers: 10,
+            max_unchoked: 4,
+            seed_ratio: None,
+            no_seed: false,
+            recheck_on_start: true,
+        })
+        .await
+        .unwrap();
+
+        let info_hash = seeder_engine.add_metadata(seeder_meta).await.unwrap();
+        let seeder_port = seeder_engine.listen_port();
+
+        let mut seeder_sub = seeder_engine.subscribe();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = seeder_sub.borrow_and_update().clone();
+                if snap
+                    .torrents
+                    .first()
+                    .is_some_and(|t| t.status == TorrentStatus::Seeding)
+                {
+                    break;
+                }
+                let _ = seeder_sub.changed().await;
+            }
+        })
+        .await
+        .expect("seeder did not enter Seeding state");
+
+        let tracker_task = tokio::spawn(async move {
+            let mut compact6 = Vec::with_capacity(18);
+            compact6.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+            compact6.extend_from_slice(&seeder_port.to_be_bytes());
+            let mut body = b"d8:intervali60e6:peers618:".to_vec();
+            body.extend_from_slice(&compact6);
+            body.push(b'e');
+
+            loop {
+                let Ok((mut sock, _)) = tracker_listener.accept().await else {
+                    break;
+                };
+                let body_clone = body.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = sock.read(&mut req_buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_clone.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body_clone).await;
+                });
+            }
+        });
+
+        unsafe {
+            env::set_var("XDG_STATE_HOME", leecher_state_dir.path());
+        }
+
+        let leecher_torrent = build_single_torrent_bytes(
+            &format!("http://[::1]:{tracker_port}/announce"),
+            filename,
+            16_384,
+            &payload,
+        );
+        let leecher_meta = Metadata::from_bytes(&leecher_torrent).unwrap();
+        assert_eq!(leecher_meta.info_hash, info_hash);
+
+        let leecher_engine = Engine::start(EngineConfig {
+            output_dir: leecher_out.path().to_path_buf(),
+            listen_port: 0,
+            max_peers: 10,
+            max_unchoked: 4,
+            seed_ratio: None,
+            no_seed: true,
+            recheck_on_start: false,
+        })
+        .await
+        .unwrap();
+
+        leecher_engine.add_metadata(leecher_meta).await.unwrap();
+
+        let mut leecher_sub = leecher_engine.subscribe();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let snap = leecher_sub.borrow_and_update().clone();
+                if snap
+                    .torrents
+                    .first()
+                    .is_some_and(|t| t.status == TorrentStatus::Completed)
+                {
+                    break;
+                }
+                let _ = leecher_sub.changed().await;
+            }
+        })
+        .await
+        .expect("leecher engine did not complete download over IPv6");
+
+        let downloaded =
+            fs::read(leecher_out.path().join(filename)).await.unwrap();
+        assert_eq!(downloaded, payload);
+
+        leecher_engine.shutdown().await;
+        seeder_engine.shutdown().await;
+        tracker_task.abort();
+
+        unsafe {
+            match old_state {
+                Some(v) => env::set_var("XDG_STATE_HOME", v),
+                None => env::remove_var("XDG_STATE_HOME"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_next_serves_both_v4_and_v6_listeners() {
+        let l4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr4 = l4.local_addr().unwrap();
+        let Ok(l6) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let addr6 = l6.local_addr().unwrap();
+
+        let _c4 = tokio::net::TcpStream::connect(addr4).await.unwrap();
+        let (_, accepted_a) =
+            timeout(Duration::from_secs(1), accept_next(Some(&l4), Some(&l6)))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(accepted_a.is_ipv4());
+
+        let _c6 = tokio::net::TcpStream::connect(addr6).await.unwrap();
+        let (_, accepted_b) =
+            timeout(Duration::from_secs(1), accept_next(Some(&l4), Some(&l6)))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(accepted_b.is_ipv6());
     }
 }
