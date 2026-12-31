@@ -11,7 +11,7 @@ pub enum Event {
         offset: u32,
         data: Bytes,
     },
-    Have(u32),
+    Have,
     KeepAlive,
     PeerNotInterested,
     PieceRequested {

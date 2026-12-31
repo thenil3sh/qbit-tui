@@ -22,7 +22,8 @@ use crate::{
         },
     },
     peer::{
-        self, Connection, Handshake, Peer, PeerSession,
+        self, Connection, CoordinatorHandles, Handshake, Peer, PeerSession,
+        SessionContext,
         choking::{ChokeCoordinator, PeerMetrics},
     },
     torrent::{
@@ -662,14 +663,18 @@ impl TorrentActor {
             self.choker.register(addr, conn.peer.id);
         let mut session = PeerSession::with_coordinator(
             conn,
-            self.info.clone(),
-            self.layout.clone(),
-            self.state.clone(),
-            self.picker.clone(),
-            metrics,
-            cmd_rx,
-            commit_tx,
-            commit_rx,
+            SessionContext {
+                torrent_info: self.info.clone(),
+                file_layout: self.layout.clone(),
+                state: self.state.clone(),
+                commit_tx,
+                commit_rx,
+            },
+            CoordinatorHandles {
+                picker: self.picker.clone(),
+                metrics,
+                cmd_rx,
+            },
         );
 
         self.session_tasks.spawn(async move {
@@ -756,10 +761,7 @@ impl TorrentActor {
                 up_rate_bps: u_rate,
                 downloaded_bytes: d_bytes,
                 uploaded_bytes: u_bytes,
-                is_choking: m.is_choking(),
-                is_interested: m.is_interested(),
-                am_choking: m.am_choking(),
-                am_interested: m.am_interested(),
+                flags: m.flags(),
             });
         }
 

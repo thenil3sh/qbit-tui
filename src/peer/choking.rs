@@ -3,7 +3,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -20,6 +20,84 @@ pub enum SessionCommand {
     Shutdown,
 }
 
+/// Compact 4-bit peer wire choking and interest state (`Copy`, `u8`-backed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerWireFlags(u8);
+
+impl Default for PeerWireFlags {
+    fn default() -> Self {
+        Self::INITIAL
+    }
+}
+
+impl PeerWireFlags {
+    const IS_CHOKING: u8 = 1 << 0;
+    const IS_INTERESTED: u8 = 1 << 1;
+    const AM_CHOKING: u8 = 1 << 2;
+    const AM_INTERESTED: u8 = 1 << 3;
+    const ALL_MASK: u8 = Self::IS_CHOKING
+        | Self::IS_INTERESTED
+        | Self::AM_CHOKING
+        | Self::AM_INTERESTED;
+
+    /// Default BEP-3 initial connection state: both sides choking, neither interested.
+    pub const INITIAL: Self = Self(Self::IS_CHOKING | Self::AM_CHOKING);
+
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & Self::ALL_MASK)
+    }
+
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn is_choking(self) -> bool {
+        (self.0 & Self::IS_CHOKING) != 0
+    }
+
+    #[must_use]
+    pub const fn is_interested(self) -> bool {
+        (self.0 & Self::IS_INTERESTED) != 0
+    }
+
+    #[must_use]
+    pub const fn am_choking(self) -> bool {
+        (self.0 & Self::AM_CHOKING) != 0
+    }
+
+    #[must_use]
+    pub const fn am_interested(self) -> bool {
+        (self.0 & Self::AM_INTERESTED) != 0
+    }
+
+    pub const fn set_is_choking(&mut self, value: bool) {
+        self.set_bit(Self::IS_CHOKING, value);
+    }
+
+    pub const fn set_is_interested(&mut self, value: bool) {
+        self.set_bit(Self::IS_INTERESTED, value);
+    }
+
+    pub const fn set_am_choking(&mut self, value: bool) {
+        self.set_bit(Self::AM_CHOKING, value);
+    }
+
+    pub const fn set_am_interested(&mut self, value: bool) {
+        self.set_bit(Self::AM_INTERESTED, value);
+    }
+
+    const fn set_bit(&mut self, mask: u8, value: bool) {
+        if value {
+            self.0 |= mask;
+        } else {
+            self.0 &= !mask;
+        }
+    }
+}
+
 /// Lock-free per-peer counters and wire state flags shared between `PeerSession`
 /// and the choking coordinator / TUI snapshot loop.
 #[derive(Debug)]
@@ -32,10 +110,7 @@ pub struct PeerMetrics {
     prev_uploaded: AtomicU64,
     down_rate_bps: AtomicU64,
     up_rate_bps: AtomicU64,
-    is_choking: AtomicBool,
-    is_interested: AtomicBool,
-    am_choking: AtomicBool,
-    am_interested: AtomicBool,
+    flags: AtomicU8,
 }
 
 impl PeerMetrics {
@@ -50,10 +125,7 @@ impl PeerMetrics {
             prev_uploaded: AtomicU64::new(0),
             down_rate_bps: AtomicU64::new(0),
             up_rate_bps: AtomicU64::new(0),
-            is_choking: AtomicBool::new(true),
-            is_interested: AtomicBool::new(false),
-            am_choking: AtomicBool::new(true),
-            am_interested: AtomicBool::new(false),
+            flags: AtomicU8::new(PeerWireFlags::INITIAL.bits()),
         }
     }
 
@@ -65,18 +137,13 @@ impl PeerMetrics {
         self.uploaded_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    #[allow(clippy::fn_params_excessive_bools)]
-    pub fn set_flags(
-        &self,
-        is_choking: bool,
-        is_interested: bool,
-        am_choking: bool,
-        am_interested: bool,
-    ) {
-        self.is_choking.store(is_choking, Ordering::Relaxed);
-        self.is_interested.store(is_interested, Ordering::Relaxed);
-        self.am_choking.store(am_choking, Ordering::Relaxed);
-        self.am_interested.store(am_interested, Ordering::Relaxed);
+    pub fn set_flags(&self, flags: PeerWireFlags) {
+        self.flags.store(flags.bits(), Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn flags(&self) -> PeerWireFlags {
+        PeerWireFlags::from_bits(self.flags.load(Ordering::Relaxed))
     }
 
     #[must_use]
@@ -101,22 +168,22 @@ impl PeerMetrics {
 
     #[must_use]
     pub fn is_choking(&self) -> bool {
-        self.is_choking.load(Ordering::Relaxed)
+        self.flags().is_choking()
     }
 
     #[must_use]
     pub fn is_interested(&self) -> bool {
-        self.is_interested.load(Ordering::Relaxed)
+        self.flags().is_interested()
     }
 
     #[must_use]
     pub fn am_choking(&self) -> bool {
-        self.am_choking.load(Ordering::Relaxed)
+        self.flags().am_choking()
     }
 
     #[must_use]
     pub fn am_interested(&self) -> bool {
-        self.am_interested.load(Ordering::Relaxed)
+        self.flags().am_interested()
     }
 
     /// Updates rolling throughput estimates over `elapsed`.
@@ -360,8 +427,12 @@ mod tests {
         let (id3, m3, mut rx3) = coord.register(addr(1003), None);
         let (id4, m4, mut rx4) = coord.register(addr(1004), None);
 
+        let mut initial_flags = PeerWireFlags::INITIAL;
+        initial_flags.set_is_choking(false);
+        initial_flags.set_is_interested(true);
+        initial_flags.set_am_interested(true);
         for m in [&m1, &m2, &m3, &m4] {
-            m.set_flags(false, true, true, true);
+            m.set_flags(initial_flags);
         }
         m1.add_downloaded(10_000);
         m2.add_downloaded(5_000);
@@ -377,10 +448,12 @@ mod tests {
         assert!(rx4.try_recv().is_err()); // stays choked
 
         // Simulate applied state
-        m1.set_flags(false, true, false, true);
-        m2.set_flags(false, true, false, true);
-        m3.set_flags(false, true, false, true);
-        m4.set_flags(false, true, true, true);
+        let mut unchoked_flags = initial_flags;
+        unchoked_flags.set_am_choking(false);
+        m1.set_flags(unchoked_flags);
+        m2.set_flags(unchoked_flags);
+        m3.set_flags(unchoked_flags);
+        m4.set_flags(initial_flags);
 
         // Rounds 1 & 2 keep optimistic slot (id3)
         coord.evaluate(false, true);

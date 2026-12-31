@@ -9,6 +9,7 @@ pub mod session;
 use std::net::{Ipv4Addr, SocketAddr};
 
 pub use bitfield::Bitfield;
+pub use choking::PeerWireFlags;
 pub use connection::Connection;
 pub use handshake::Handshake;
 pub use id::PEER_ID as ID;
@@ -16,7 +17,7 @@ pub use message::*;
 use serde::Deserialize;
 pub(crate) use session::Error as SessionError;
 pub(crate) use session::Piece;
-pub use session::Session as PeerSession;
+pub use session::{CoordinatorHandles, Session as PeerSession, SessionContext};
 
 use crate::peer::id::Id;
 

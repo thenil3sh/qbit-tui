@@ -6,10 +6,10 @@ mod piece;
 mod protocol;
 mod runtime;
 
-pub use core::{ChokingMode, Session};
+pub use core::{ChokingMode, CoordinatorHandles, Session, SessionContext};
 pub use error::{Error, Result};
-pub use event::Event;
-pub use piece::Piece;
+pub(crate) use event::Event;
+pub(crate) use piece::Piece;
 
 #[cfg(test)]
 mod tests {

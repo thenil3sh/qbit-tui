@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, path::PathBuf};
 
-use crate::torrent::InfoHash;
+use crate::{peer::PeerWireFlags, torrent::InfoHash};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TorrentStatus {
@@ -40,7 +40,6 @@ pub struct FileSnapshot {
 }
 
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct PeerSnapshot {
     pub addr: SocketAddr,
     pub client: String,
@@ -48,10 +47,7 @@ pub struct PeerSnapshot {
     pub up_rate_bps: u64,
     pub downloaded_bytes: u64,
     pub uploaded_bytes: u64,
-    pub is_choking: bool,
-    pub is_interested: bool,
-    pub am_choking: bool,
-    pub am_interested: bool,
+    pub flags: PeerWireFlags,
 }
 
 #[derive(Debug, Clone)]

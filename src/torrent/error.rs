@@ -10,8 +10,6 @@ pub enum Error {
     BencodeDecode(String),
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error("Data directory missing or not set")]
-    DataDirMissing,
     #[error("Invalid path in torrent metadata: {0}")]
     InvalidPath(String),
 }

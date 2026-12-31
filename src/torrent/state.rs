@@ -1,10 +1,9 @@
-use std::{collections::HashSet, ffi::OsString, io, path::PathBuf, sync::Arc};
+use std::{collections::HashSet, ffi::OsString, io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tokio::{
     fs::{self, File, create_dir_all},
     io::AsyncReadExt,
-    sync::Mutex,
 };
 use tracing::warn;
 
@@ -12,8 +11,6 @@ use crate::{
     peer::{self, Bitfield},
     torrent::{self, InfoHash, Metadata, info::NormalisedInfo},
 };
-
-pub type AtomicState = Arc<Mutex<State>>;
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct State {
@@ -94,12 +91,6 @@ impl State {
         }
         state.downloaded = state.bit_field.count_ones();
         Ok(state)
-    }
-
-    /// Consumes current `State` to give out an [`AtomicState`].
-    #[must_use]
-    pub fn atomic(self) -> AtomicState {
-        Arc::new(Mutex::new(self))
     }
 
     pub(crate) async fn from_file(file: &mut File) -> io::Result<Self> {

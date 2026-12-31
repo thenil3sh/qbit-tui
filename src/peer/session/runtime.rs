@@ -61,8 +61,8 @@ impl Session {
                 } => {
                     match cmd {
                         Some(SessionCommand::SetChoking(choke)) => {
-                            if self.am_choking != choke {
-                                self.am_choking = choke;
+                            if self.flags.am_choking() != choke {
+                                self.flags.set_am_choking(choke);
                                 self.sync_metrics_flags();
                                 let msg = if choke {
                                     self.pending_uploads.clear();
@@ -129,21 +129,21 @@ impl Session {
     async fn try_reschedule(&mut self) -> session::Result<()> {
         let should_be = self.should_be_interested().await;
         if !should_be {
-            if self.am_interested {
-                self.am_interested = false;
+            if self.flags.am_interested() {
+                self.flags.set_am_interested(false);
                 self.sync_metrics_flags();
                 self.connection.send(Message::NotInterested).await?;
             }
             return Ok(());
         }
 
-        if !self.am_interested {
-            self.am_interested = true;
+        if !self.flags.am_interested() {
+            self.flags.set_am_interested(true);
             self.sync_metrics_flags();
             self.connection.send(Message::Interested).await?;
         }
 
-        if self.is_choking {
+        if self.flags.is_choking() {
             return Ok(());
         }
 

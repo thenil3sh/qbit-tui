@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::{borrow::Cow, net::Ipv4Addr};
 
 use bendy::decoding::{Decoder, Object};
 
@@ -23,15 +23,13 @@ impl TryFrom<&[u8]> for Response {
         let mut decoder = Decoder::new(value);
         let obj = decoder
             .next_object()
-            .map_err(|e| Error::Bencode(e.to_string()))?
-            .ok_or_else(|| {
-                Error::Bencode("empty tracker response".to_string())
-            })?;
+            .map_err(|e| Error::Bencode(Cow::Owned(e.to_string())))?
+            .ok_or(Error::Bencode(Cow::Borrowed("empty tracker response")))?;
 
         let Object::Dict(mut dict) = obj else {
-            return Err(Error::Bencode(
-                "expected top-level bencoded dictionary".to_string(),
-            ));
+            return Err(Error::Bencode(Cow::Borrowed(
+                "expected top-level bencoded dictionary",
+            )));
         };
 
         let mut failure_reason: Option<String> = None;
@@ -43,7 +41,7 @@ impl TryFrom<&[u8]> for Response {
 
         while let Some((key, val)) = dict
             .next_pair()
-            .map_err(|e| Error::Bencode(e.to_string()))?
+            .map_err(|e| Error::Bencode(Cow::Owned(e.to_string())))?
         {
             match key {
                 b"failure reason" => {
@@ -80,10 +78,9 @@ impl TryFrom<&[u8]> for Response {
                         peers = Some(parse_dict_peers(list)?);
                     }
                     _ => {
-                        return Err(Error::Bencode(
-                            "unexpected type for tracker peers field"
-                                .to_string(),
-                        ));
+                        return Err(Error::Bencode(Cow::Borrowed(
+                            "unexpected type for tracker peers field",
+                        )));
                     }
                 },
                 _ => {
@@ -115,7 +112,7 @@ fn skip_object(obj: Object<'_, '_>) -> Result<()> {
         Object::List(mut list) => {
             while let Some(item) = list
                 .next_object()
-                .map_err(|e| Error::Bencode(e.to_string()))?
+                .map_err(|e| Error::Bencode(Cow::Owned(e.to_string())))?
             {
                 skip_object(item)?;
             }
@@ -124,7 +121,7 @@ fn skip_object(obj: Object<'_, '_>) -> Result<()> {
         Object::Dict(mut dict) => {
             while let Some((_, val)) = dict
                 .next_pair()
-                .map_err(|e| Error::Bencode(e.to_string()))?
+                .map_err(|e| Error::Bencode(Cow::Owned(e.to_string())))?
             {
                 skip_object(val)?;
             }
@@ -135,10 +132,10 @@ fn skip_object(obj: Object<'_, '_>) -> Result<()> {
 
 fn parse_compact_peers(raw: &[u8]) -> Result<Vec<Peer>> {
     if !raw.len().is_multiple_of(6) {
-        return Err(Error::Bencode(format!(
+        return Err(Error::Bencode(Cow::Owned(format!(
             "compact peers byte length {} is not a multiple of 6",
             raw.len()
-        )));
+        ))));
     }
 
     let (chunks, _) = raw.as_chunks::<6>();
@@ -159,12 +156,12 @@ fn parse_dict_peers(
     let mut peers = Vec::new();
     while let Some(item) = list
         .next_object()
-        .map_err(|e| Error::Bencode(e.to_string()))?
+        .map_err(|e| Error::Bencode(Cow::Owned(e.to_string())))?
     {
         let Object::Dict(mut dict) = item else {
-            return Err(Error::Bencode(
-                "expected dictionary inside peers list".to_string(),
-            ));
+            return Err(Error::Bencode(Cow::Borrowed(
+                "expected dictionary inside peers list",
+            )));
         };
 
         let mut ip: Option<Ipv4Addr> = None;
@@ -173,13 +170,14 @@ fn parse_dict_peers(
 
         while let Some((k, v)) = dict
             .next_pair()
-            .map_err(|e| Error::Bencode(e.to_string()))?
+            .map_err(|e| Error::Bencode(Cow::Owned(e.to_string())))?
         {
             match k {
                 b"ip" => {
                     if let Object::Bytes(b) = v {
-                        let s = std::str::from_utf8(b)
-                            .map_err(|e| Error::Bencode(e.to_string()))?;
+                        let s = std::str::from_utf8(b).map_err(|e| {
+                            Error::Bencode(Cow::Owned(e.to_string()))
+                        })?;
                         ip = s.parse::<Ipv4Addr>().ok();
                     }
                 }

@@ -28,13 +28,24 @@ async fn main() -> anyhow::Result<()> {
 
     if cli.headless {
         init_headless_tracing();
+        if cli.torrents.is_empty() {
+            anyhow::bail!("--headless requires at least one .torrent file");
+        }
         let engine = Engine::start(config).await?;
+        let mut loaded = 0usize;
         for path in &cli.torrents {
-            if let Err(err) = engine.add_torrent_file(path).await {
-                error!(path = %path.display(), error = %err, "failed to load torrent");
+            match engine.add_torrent_file(path).await {
+                Ok(_) => loaded += 1,
+                Err(err) => {
+                    error!(path = %path.display(), error = %err, "failed to load torrent");
+                }
             }
         }
-        run_headless(engine, !cli.torrents.is_empty()).await;
+        if loaded == 0 {
+            engine.shutdown().await;
+            anyhow::bail!("failed to load any torrent files in headless mode");
+        }
+        run_headless(engine, true).await;
         return Ok(());
     }
 

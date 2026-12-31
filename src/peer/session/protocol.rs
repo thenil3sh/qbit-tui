@@ -20,7 +20,7 @@ impl Session {
         match event {
             Event::BitFieldUpdated
             | Event::UnchokedMe
-            | Event::Have(_)
+            | Event::Have
             | Event::KeepAlive => {
                 // Interest, piece reservation, and request pipelining are handled
                 // uniformly by `try_reschedule()` after every event.
@@ -32,9 +32,9 @@ impl Session {
             } => self.handle_piece(index, offset, data).await?,
             Event::PeerInterested => {
                 if self.choking_mode == ChokingMode::AutoUnchoke
-                    && self.am_choking
+                    && self.flags.am_choking()
                 {
-                    self.am_choking = false;
+                    self.flags.set_am_choking(false);
                     self.sync_metrics_flags();
                     self.connection.send(Message::Unchoke).await?;
                 }
@@ -90,7 +90,7 @@ impl Session {
     pub(crate) async fn drain_pending_uploads(
         &mut self,
     ) -> session::Result<()> {
-        if self.am_choking {
+        if self.flags.am_choking() {
             self.pending_uploads.clear();
             return Ok(());
         }
@@ -133,7 +133,7 @@ impl Session {
     }
 
     async fn handle_choked_me(&mut self) {
-        self.is_choking = true;
+        self.flags.set_is_choking(true);
         self.sync_metrics_flags();
         if let Some(piece) = self.current_piece.take() {
             if !self.current_piece_endgame {
@@ -222,12 +222,12 @@ impl Session {
                 Ok(Event::BitFieldUpdated)
             }
             Message::Choke => {
-                self.is_choking = true;
+                self.flags.set_is_choking(true);
                 self.sync_metrics_flags();
                 Ok(Event::ChokedMe)
             }
             Message::Unchoke => {
-                self.is_choking = false;
+                self.flags.set_is_choking(false);
                 self.sync_metrics_flags();
                 Ok(Event::UnchokedMe)
             }
@@ -259,10 +259,10 @@ impl Session {
                 if !was_set {
                     self.picker.lock().await.on_peer_have(x);
                 }
-                Ok(Event::Have(x))
+                Ok(Event::Have)
             }
             Message::Interested => {
-                self.is_interested = true;
+                self.flags.set_is_interested(true);
                 self.sync_metrics_flags();
                 Ok(Event::PeerInterested)
             }
@@ -277,7 +277,7 @@ impl Session {
             }),
             Message::KeepAlive => Ok(Event::KeepAlive),
             Message::NotInterested => {
-                self.is_interested = false;
+                self.flags.set_is_interested(false);
                 self.sync_metrics_flags();
                 Ok(Event::PeerNotInterested)
             }

@@ -1,5 +1,5 @@
 use serde_bytes::ByteBuf;
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use crate::torrent::{
     self, Error, Info, InfoHash, Metadata, RawInfo, info::FileMode,
@@ -120,18 +120,6 @@ impl NormalisedInfo {
         let end = start.checked_add(20)?;
         let slice = self.pieces.get(start..end)?;
         slice.try_into().ok()
-    }
-
-    /// Returns the legacy default data directory for this torrent (`<data_dir>/.qbit/<hash>`).
-    ///
-    /// # Errors
-    /// Returns [`Error::DataDirMissing`] if the platform data directory cannot be resolved.
-    pub fn base_dir(&self) -> torrent::Result<PathBuf> {
-        let base_dir = dirs::data_dir()
-            .ok_or(Error::DataDirMissing)?
-            .join(".qbit")
-            .join(self.info_hash.to_string());
-        Ok(base_dir)
     }
 }
 

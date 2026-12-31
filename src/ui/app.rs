@@ -457,10 +457,10 @@ impl App {
         let rows = t.peers.iter().skip(self.detail_scroll).map(|p| {
             let flags = format!(
                 "{}{}{}{}",
-                if p.am_choking { 'C' } else { 'U' },
-                if p.am_interested { 'I' } else { '-' },
-                if p.is_choking { 'c' } else { 'u' },
-                if p.is_interested { 'i' } else { '-' },
+                if p.flags.am_choking() { 'C' } else { 'U' },
+                if p.flags.am_interested() { 'I' } else { '-' },
+                if p.flags.is_choking() { 'c' } else { 'u' },
+                if p.flags.is_interested() { 'i' } else { '-' },
             );
             Row::new(vec![
                 Cell::from(p.addr.to_string()),

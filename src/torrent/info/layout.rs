@@ -122,15 +122,6 @@ impl FileLayout {
     }
 }
 
-impl TryFrom<&NormalisedInfo> for FileLayout {
-    type Error = torrent::Error;
-
-    fn try_from(info: &NormalisedInfo) -> Result<Self, Self::Error> {
-        let base_dir = info.base_dir()?;
-        Self::build(&base_dir, info)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

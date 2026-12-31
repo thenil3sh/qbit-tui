@@ -29,28 +29,24 @@ fn parse_udp_authority(url: &str) -> Result<&str> {
 }
 
 fn read_u32_be(slice: &[u8], offset: usize) -> Result<u32> {
-    let end = offset.checked_add(4).ok_or_else(|| {
-        Error::UdpProtocol("UDP response offset overflow".to_string())
-    })?;
+    let end = offset
+        .checked_add(4)
+        .ok_or(Error::UdpProtocol("UDP response offset overflow"))?;
     let arr: [u8; 4] = slice
         .get(offset..end)
         .and_then(|s| s.try_into().ok())
-        .ok_or_else(|| {
-        Error::UdpProtocol("short UDP response".to_string())
-    })?;
+        .ok_or(Error::UdpProtocol("short UDP response"))?;
     Ok(u32::from_be_bytes(arr))
 }
 
 fn read_u64_be(slice: &[u8], offset: usize) -> Result<u64> {
-    let end = offset.checked_add(8).ok_or_else(|| {
-        Error::UdpProtocol("UDP response offset overflow".to_string())
-    })?;
+    let end = offset
+        .checked_add(8)
+        .ok_or(Error::UdpProtocol("UDP response offset overflow"))?;
     let arr: [u8; 8] = slice
         .get(offset..end)
         .and_then(|s| s.try_into().ok())
-        .ok_or_else(|| {
-        Error::UdpProtocol("short UDP response".to_string())
-    })?;
+        .ok_or(Error::UdpProtocol("short UDP response"))?;
     Ok(u64::from_be_bytes(arr))
 }
 
@@ -110,14 +106,14 @@ async fn connect_phase(
                 let packet = resp.get(..len).unwrap_or_default();
                 if packet.len() < 8 {
                     return Err(Error::UdpProtocol(
-                        "short UDP connect response".to_string(),
+                        "short UDP connect response",
                     ));
                 }
                 let action = read_u32_be(packet, 0)?;
                 let resp_tx = read_u32_be(packet, 4)?;
                 if resp_tx != tx_id {
                     return Err(Error::UdpProtocol(
-                        "unexpected transaction id in UDP connect".to_string(),
+                        "unexpected transaction id in UDP connect",
                     ));
                 }
                 if action == ACTION_ERROR {
@@ -129,8 +125,7 @@ async fn connect_phase(
                 }
                 if action != ACTION_CONNECT || packet.len() < 16 {
                     return Err(Error::UdpProtocol(
-                        "unexpected action or short UDP connect response"
-                            .to_string(),
+                        "unexpected action or short UDP connect response",
                     ));
                 }
                 return read_u64_be(packet, 8);
@@ -186,14 +181,14 @@ async fn announce_phase(
                 let packet = resp.get(..len).unwrap_or_default();
                 if packet.len() < 8 {
                     return Err(Error::UdpProtocol(
-                        "short UDP announce response".to_string(),
+                        "short UDP announce response",
                     ));
                 }
                 let action = read_u32_be(packet, 0)?;
                 let resp_tx = read_u32_be(packet, 4)?;
                 if resp_tx != tx_id {
                     return Err(Error::UdpProtocol(
-                        "transaction id mismatch in UDP announce".to_string(),
+                        "transaction id mismatch in UDP announce",
                     ));
                 }
                 if action == ACTION_ERROR {
@@ -205,7 +200,7 @@ async fn announce_phase(
                 }
                 if action != ACTION_ANNOUNCE || packet.len() < 20 {
                     return Err(Error::UdpProtocol(
-                        "invalid UDP announce response header".to_string(),
+                        "invalid UDP announce response header",
                     ));
                 }
 
@@ -216,8 +211,7 @@ async fn announce_phase(
                 let peers_raw = packet.get(20..).unwrap_or_default();
                 if !peers_raw.len().is_multiple_of(6) {
                     return Err(Error::UdpProtocol(
-                        "UDP compact peers payload not divisible by 6"
-                            .to_string(),
+                        "UDP compact peers payload not divisible by 6",
                     ));
                 }
                 let (chunks, _) = peers_raw.as_chunks::<6>();

@@ -1,4 +1,4 @@
-use std::io;
+use std::{borrow::Cow, io};
 
 use reqwest::StatusCode;
 
@@ -17,7 +17,7 @@ pub enum Error {
     #[error("Tracker returned HTTP status {0}")]
     HttpStatus(StatusCode),
     #[error("Tracker bencode decode error: {0}")]
-    Bencode(String),
+    Bencode(Cow<'static, str>),
     #[error("Tracker returned failure reason: {0}")]
     FailureReason(String),
     #[error(transparent)]
@@ -25,7 +25,7 @@ pub enum Error {
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("UDP tracker protocol error: {0}")]
-    UdpProtocol(String),
+    UdpProtocol(&'static str),
     #[error("Tracker request timed out")]
     Timeout,
 }

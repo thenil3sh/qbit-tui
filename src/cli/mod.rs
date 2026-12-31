@@ -4,10 +4,9 @@ use clap::Parser;
 
 use crate::engine::EngineConfig;
 
-/// qbit — Minimal BitTorrent client with a live Ratatui TUI and headless mode.
+/// `qbit` — Minimal `BitTorrent` client with a live `Ratatui` TUI and headless mode.
 #[derive(Parser, Debug, Clone, PartialEq)]
 #[command(name = "qbit", version, about)]
-#[allow(clippy::doc_markdown)]
 pub struct Cli {
     /// One or more `.torrent` files to load on startup.
     #[arg(value_name = "TORRENT_FILE")]
@@ -33,7 +32,7 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub no_seed: bool,
 
-    /// Stop seeding once upload/total_length reaches this ratio (e.g. `1.5`).
+    /// Stop seeding once `upload/total_length` reaches this ratio (e.g. `1.5`).
     #[arg(long, value_name = "RATIO")]
     pub seed_ratio: Option<f64>,
 

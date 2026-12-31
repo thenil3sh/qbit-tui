@@ -1,7 +1,7 @@
-pub mod committer;
-pub mod error;
-pub mod event;
-pub mod job;
+mod committer;
+mod error;
+mod event;
+mod job;
 
 pub use committer::Committer;
 pub use error::{Error, Result};

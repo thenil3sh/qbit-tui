@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use serde_bytes::ByteBuf;
-use std::{fmt::Debug, ops::Deref, sync::Arc};
+use std::{fmt::Debug, ops::Deref};
 
 use crate::torrent::info::FileMode;
 
@@ -27,31 +27,7 @@ pub struct InfoFile {
     pub path: Vec<String>,
 }
 
-pub type AtomicInfo = Arc<Info>;
-
 impl Info {
-    /// Returns the byte length of piece `index`, or `None` if out of bounds or invalid.
-    #[must_use]
-    pub fn piece_len(&self, index: u32) -> Option<u32> {
-        if self.piece_length == 0 || !self.pieces.len().is_multiple_of(20) {
-            return None;
-        }
-        let num_pieces = u32::try_from(self.pieces.len() / 20).ok()?;
-        if index >= num_pieces {
-            return None;
-        }
-        let total_length = self.total_length();
-        let start =
-            u64::from(index).checked_mul(u64::from(self.piece_length))?;
-        if start >= total_length {
-            return None;
-        }
-        let end = start
-            .saturating_add(u64::from(self.piece_length))
-            .min(total_length);
-        u32::try_from(end.checked_sub(start)?).ok()
-    }
-
     /// Returns total length of downloadable content, in bytes.
     #[must_use]
     pub fn total_length(&self) -> u64 {
@@ -61,12 +37,6 @@ impl Info {
                 files.iter().map(|f| f.length).sum()
             }
         }
-    }
-
-    /// Consumes info and gives out [`AtomicInfo`] (aliased [`Arc<Info>`]).
-    #[must_use]
-    pub fn atomic(self) -> AtomicInfo {
-        Arc::new(self)
     }
 }
 

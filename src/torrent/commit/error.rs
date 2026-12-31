@@ -6,8 +6,6 @@ use crate::peer::bitfield;
 pub enum Error {
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error("Base directory couldn't be found")]
-    BaseDirectoryNotFound,
     #[error("Invalid piece index {0}")]
     InvalidPieceIndex(u32),
     #[error(transparent)]

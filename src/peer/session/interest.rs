@@ -47,7 +47,10 @@ impl Session {
         offset: u32,
         length: u32,
     ) -> bool {
-        if self.am_choking || length == 0 || length > MAX_SERVED_BLOCK_LEN {
+        if self.flags.am_choking()
+            || length == 0
+            || length > MAX_SERVED_BLOCK_LEN
+        {
             return false;
         }
         let Some(piece_len) = self.torrent_info.piece_len(index) else {

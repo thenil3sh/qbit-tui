@@ -16,8 +16,7 @@ const PIPELINE_DEPTH: usize = 4;
 
 pub struct Piece {
     index: u32,
-    #[allow(clippy::struct_field_names)]
-    piece_len: u32,
+    len: u32,
     max_block_len: u32,
     pending: VecDeque<Block>,
     on_fly: HashSet<u32>,
@@ -44,7 +43,7 @@ impl Piece {
         let buffer = BytesMut::zeroed(buf_len);
         Self {
             index,
-            piece_len,
+            len: piece_len,
             max_block_len,
             pending,
             on_fly: HashSet::new(),
@@ -60,11 +59,11 @@ impl Piece {
 
     #[must_use]
     pub const fn piece_len(&self) -> u32 {
-        self.piece_len
+        self.len
     }
 
     const fn total_blocks(&self) -> u32 {
-        self.piece_len.div_ceil(self.max_block_len)
+        self.len.div_ceil(self.max_block_len)
     }
 
     /// Pops the next block request and marks it as in flight.
@@ -86,8 +85,8 @@ impl Piece {
         self.on_fly
             .drain()
             .filter_map(|offset| {
-                if offset < self.piece_len {
-                    let len = self.max_block_len.min(self.piece_len - offset);
+                if offset < self.len {
+                    let len = self.max_block_len.min(self.len - offset);
                     Some((offset, len))
                 } else {
                     None
@@ -107,24 +106,6 @@ impl Piece {
         self.on_fly.len() < PIPELINE_DEPTH
     }
 
-    #[must_use]
-    pub fn has_pending_req(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    #[must_use]
-    pub fn progress(&self) -> (usize, usize) {
-        (
-            self.received.len(),
-            usize::try_from(self.total_blocks()).unwrap_or(usize::MAX),
-        )
-    }
-
-    #[must_use]
-    pub fn pending_count(&self) -> usize {
-        self.pending.len()
-    }
-
     /// Validates and writes a received block into the piece buffer.
     ///
     /// # Errors
@@ -139,10 +120,10 @@ impl Piece {
         if self.index != index {
             return Err(Error::InvalidPieceIndex);
         }
-        if offset >= self.piece_len {
+        if offset >= self.len {
             return Err(Error::InvalidBlockLength);
         }
-        let expected_len = self.max_block_len.min(self.piece_len - offset);
+        let expected_len = self.max_block_len.min(self.len - offset);
 
         if self.received.contains(&offset) {
             return Err(Error::DuplicateBlock {
@@ -181,15 +162,15 @@ impl Piece {
     pub fn rebuild_pending(&mut self) {
         self.pending.clear();
         let mut offset = 0u32;
-        while offset < self.piece_len {
-            let len = self.max_block_len.min(self.piece_len - offset);
+        while offset < self.len {
+            let len = self.max_block_len.min(self.len - offset);
             self.pending.push_back(Block::new(offset, len));
             offset = offset.saturating_add(self.max_block_len);
         }
     }
 
     pub fn reset(&mut self) {
-        let buf_len = usize::try_from(self.piece_len).unwrap_or(0);
+        let buf_len = usize::try_from(self.len).unwrap_or(0);
         self.buffer = BytesMut::zeroed(buf_len);
         self.on_fly.clear();
         self.received.clear();
@@ -203,11 +184,6 @@ impl Piece {
         hasher.update(&self.buffer);
         let result: [u8; 20] = hasher.finalize().into();
         &result == expected_hash
-    }
-
-    #[must_use]
-    pub fn data(&self) -> &[u8] {
-        &self.buffer
     }
 
     #[must_use]
@@ -243,9 +219,6 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
-    #[error("Received bad piece from peer")]
-    BadPiece,
-
     #[error("Peer sent a duplicate block")]
     DuplicateBlock { index: u32, block: u32 },
 
@@ -257,9 +230,6 @@ pub enum Error {
 
     #[error("Received piece with invalid index")]
     InvalidPieceIndex,
-
-    #[error("Hash check failed")]
-    HashMismatch,
 }
 
 struct Block {
@@ -301,7 +271,7 @@ mod tests {
 
         // Reset must re-allocate zeroed buffer of full length
         piece.reset();
-        assert_eq!(piece.data().len(), 20_000);
+        assert_eq!(piece.buffer.len(), 20_000);
         let _ = piece.next_block().unwrap();
         assert!(piece.update_buffer(0, 0, &[0xAB; 16384]).is_ok());
     }

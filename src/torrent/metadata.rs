@@ -1,6 +1,6 @@
 use std::{collections::HashSet, fmt::Debug, fs, path::Path};
 
-use bendy::decoding::Object::Dict;
+use bendy::decoding::Object;
 use serde::{Deserialize, Deserializer};
 
 use crate::torrent::{self, Error, Info, InfoHash, RawInfo};
@@ -88,10 +88,10 @@ pub struct Metadata {
 
     pub info: Info,
 
-    #[serde(default)]
+    #[serde(skip_deserializing, default)]
     pub info_hash: InfoHash,
 
-    #[serde(default)]
+    #[serde(skip_deserializing, default)]
     info_byte: RawInfo,
 
     #[serde(
@@ -113,17 +113,78 @@ impl Metadata {
         Self::from_bytes(&bytes)
     }
 
-    /// Parses bencoded `.torrent` bytes, extracting raw `info` bytes and computing `info_hash`.
+    /// Parses bencoded `.torrent` bytes in a single pass, extracting raw `info`
+    /// bytes and computing `info_hash`.
     ///
     /// # Errors
     /// Returns [`torrent::Error`] if bencode decoding fails or the `info` dictionary is missing.
     pub fn from_bytes(bytes: &[u8]) -> torrent::Result<Self> {
-        let mut metadata: Self = bendy::serde::from_bytes(bytes)?;
-        let raw_info = RawInfo::from(Self::scrap_raw_info(bytes)?);
-        let info_hash = InfoHash::from(&raw_info);
-        metadata.info_byte = raw_info;
-        metadata.info_hash = info_hash;
-        Ok(metadata)
+        let mut decoder = bendy::decoding::Decoder::new(bytes);
+        let root = decoder
+            .next_object()
+            .map_err(|e| Error::BencodeDecode(e.to_string()))?
+            .ok_or(Error::InvalidTorrent("empty torrent file"))?;
+        let Object::Dict(mut dict) = root else {
+            return Err(Error::InvalidTorrent(
+                "expected a top-level bencoded dictionary",
+            ));
+        };
+
+        let mut announce = None;
+        let mut announce_list = Vec::new();
+        let mut created_by = None;
+        let mut creation_date = None;
+        let mut url_list = Vec::new();
+        let mut parsed_info: Option<(Info, RawInfo, InfoHash)> = None;
+
+        while let Some((key, val)) = dict
+            .next_pair()
+            .map_err(|e| Error::BencodeDecode(e.to_string()))?
+        {
+            match key {
+                b"announce" => {
+                    announce = Some(decode_utf8_string(&val, "announce")?);
+                }
+                b"announce-list" => {
+                    announce_list = decode_announce_list(val)?;
+                }
+                b"created by" => {
+                    created_by = Some(decode_utf8_string(&val, "created by")?);
+                }
+                b"creation date" => {
+                    let Object::Integer(raw) = val else {
+                        return Err(Error::InvalidTorrent(
+                            "expected integer for creation date",
+                        ));
+                    };
+                    let ts = raw.parse::<u64>().map_err(|_| {
+                        Error::InvalidTorrent("invalid creation date integer")
+                    })?;
+                    creation_date = Some(ts);
+                }
+                b"url-list" => {
+                    url_list = decode_url_list(val)?;
+                }
+                b"info" => {
+                    parsed_info = Some(Self::scrape_raw_info(val)?);
+                }
+                _ => skip_bencode_object(val)?,
+            }
+        }
+
+        let (info, info_byte, info_hash) = parsed_info
+            .ok_or(Error::InvalidTorrent("missing info dictionary"))?;
+
+        Ok(Self {
+            announce,
+            announce_list,
+            created_by,
+            creation_date,
+            info,
+            info_hash,
+            info_byte,
+            url_list,
+        })
     }
 
     #[must_use]
@@ -156,30 +217,118 @@ impl Metadata {
         urls
     }
 
-    fn scrap_raw_info(buffer: &[u8]) -> torrent::Result<Vec<u8>> {
-        let mut decoder = bendy::decoding::Decoder::new(buffer);
-
-        let torrent_object = decoder
-            .next_object()
-            .map_err(|e| Error::BencodeDecode(e.to_string()))?
-            .ok_or(Error::InvalidTorrent("empty torrent file"))?;
-        let Dict(mut dict) = torrent_object else {
+    fn scrape_raw_info(
+        val: Object<'_, '_>,
+    ) -> torrent::Result<(Info, RawInfo, InfoHash)> {
+        let Object::Dict(dict) = val else {
             return Err(Error::InvalidTorrent(
-                "expected a top-level bencoded dictionary",
+                "info field is not a dictionary",
             ));
         };
-
-        while let Ok(Some(object)) = dict.next_pair() {
-            if let (b"info", Dict(x)) = object {
-                let raw = x
-                    .into_raw()
-                    .map_err(|e| Error::BencodeDecode(e.to_string()))?;
-                return Ok(raw.to_vec());
-            }
-        }
-        Err(Error::InvalidTorrent("missing info dictionary"))
+        let raw = dict
+            .into_raw()
+            .map_err(|e| Error::BencodeDecode(e.to_string()))?;
+        let info: Info = bendy::serde::from_bytes(raw)?;
+        let raw_info = RawInfo::from(raw.to_vec());
+        let info_hash = InfoHash::from(&raw_info);
+        Ok((info, raw_info, info_hash))
     }
+}
 
+fn decode_utf8_string(
+    val: &Object<'_, '_>,
+    field: &'static str,
+) -> torrent::Result<String> {
+    let Object::Bytes(bytes) = val else {
+        return Err(Error::InvalidTorrent(field));
+    };
+    let s = std::str::from_utf8(bytes)
+        .map_err(|_| Error::InvalidTorrent("non-UTF-8 string in metadata"))?;
+    Ok(s.to_string())
+}
+
+fn decode_announce_list(
+    val: Object<'_, '_>,
+) -> torrent::Result<Vec<Vec<String>>> {
+    let Object::List(mut outer) = val else {
+        return Err(Error::InvalidTorrent("announce-list is not a list"));
+    };
+    let mut tiers = Vec::new();
+    while let Some(tier_obj) = outer
+        .next_object()
+        .map_err(|e| Error::BencodeDecode(e.to_string()))?
+    {
+        let Object::List(mut inner) = tier_obj else {
+            return Err(Error::InvalidTorrent(
+                "announce-list tier is not a list",
+            ));
+        };
+        let mut urls = Vec::new();
+        while let Some(url_obj) = inner
+            .next_object()
+            .map_err(|e| Error::BencodeDecode(e.to_string()))?
+        {
+            urls.push(decode_utf8_string(&url_obj, "announce-list url")?);
+        }
+        tiers.push(urls);
+    }
+    Ok(tiers)
+}
+
+fn decode_url_list(val: Object<'_, '_>) -> torrent::Result<Vec<String>> {
+    match val {
+        Object::Bytes(bytes) => {
+            let s = std::str::from_utf8(bytes).map_err(|_| {
+                Error::InvalidTorrent("non-UTF-8 string in url-list")
+            })?;
+            Ok(if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![s.to_string()]
+            })
+        }
+        Object::List(mut list) => {
+            let mut out = Vec::new();
+            while let Some(item) = list
+                .next_object()
+                .map_err(|e| Error::BencodeDecode(e.to_string()))?
+            {
+                let s = decode_utf8_string(&item, "url-list entry")?;
+                if !s.is_empty() {
+                    out.push(s);
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(Error::InvalidTorrent("url-list must be string or list")),
+    }
+}
+
+fn skip_bencode_object(obj: Object<'_, '_>) -> torrent::Result<()> {
+    match obj {
+        Object::Bytes(_) | Object::Integer(_) => Ok(()),
+        Object::List(mut list) => {
+            while let Some(item) = list
+                .next_object()
+                .map_err(|e| Error::BencodeDecode(e.to_string()))?
+            {
+                skip_bencode_object(item)?;
+            }
+            Ok(())
+        }
+        Object::Dict(mut dict) => {
+            while let Some((_, val)) = dict
+                .next_pair()
+                .map_err(|e| Error::BencodeDecode(e.to_string()))?
+            {
+                skip_bencode_object(val)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+impl Metadata {
     /// Gives out fake metadata (only for tests).
     #[cfg(test)]
     pub(crate) fn fake() -> Self {
