@@ -1,4 +1,8 @@
-use std::collections::{HashSet, VecDeque};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::PoisonError,
+    time::{Duration, Instant},
+};
 
 use bytes::{Bytes, BytesMut};
 use sha1::{Digest, Sha1};
@@ -21,6 +25,7 @@ pub struct Piece {
     pending: VecDeque<Block>,
     on_fly: HashSet<u32>,
     received: HashSet<u32>,
+    oldest_req_at: Option<Instant>,
     buffer: BytesMut,
 }
 
@@ -48,6 +53,7 @@ impl Piece {
             pending,
             on_fly: HashSet::new(),
             received: HashSet::new(),
+            oldest_req_at: None,
             buffer,
         }
     }
@@ -66,10 +72,23 @@ impl Piece {
         self.len.div_ceil(self.max_block_len)
     }
 
+    /// Returns the deadline by which an in-flight block must arrive before
+    /// considering the peer stalled/snubbing.
+    #[must_use]
+    pub fn request_deadline(&self, timeout: Duration) -> Option<Instant> {
+        if self.on_fly.is_empty() {
+            return None;
+        }
+        self.oldest_req_at.and_then(|at| at.checked_add(timeout))
+    }
+
     /// Pops the next block request and marks it as in flight.
     pub fn next_block(&mut self) -> Option<Message> {
         if let Some(Block { offset, length }) = self.pending.pop_front() {
             self.on_fly.insert(offset);
+            if self.oldest_req_at.is_none() {
+                self.oldest_req_at = Some(Instant::now());
+            }
             return Some(Message::Request {
                 index: self.index,
                 offset,
@@ -82,6 +101,7 @@ impl Piece {
     /// Drains all in-flight offsets and converts them into `(offset, length)` pairs
     /// for sending [`Message::Cancel`].
     pub fn drain_on_fly(&mut self) -> Vec<(u32, u32)> {
+        self.oldest_req_at = None;
         self.on_fly
             .drain()
             .filter_map(|offset| {
@@ -156,6 +176,11 @@ impl Piece {
 
         self.on_fly.remove(&offset);
         self.received.insert(offset);
+        self.oldest_req_at = if self.on_fly.is_empty() {
+            None
+        } else {
+            Some(Instant::now())
+        };
         Ok(())
     }
 
@@ -174,6 +199,7 @@ impl Piece {
         self.buffer = BytesMut::zeroed(buf_len);
         self.on_fly.clear();
         self.received.clear();
+        self.oldest_req_at = None;
         self.rebuild_pending();
     }
 
@@ -205,10 +231,16 @@ impl Session {
             return Ok(());
         };
         let index = piece.index();
-        self.state.lock().await.mark_pending_commit(index);
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mark_pending_commit(index);
         let commit_job = CommitJob::from(piece);
         if let Err(err) = self.commit_tx.send(commit_job).await {
-            self.state.lock().await.clear_pending_commit(index);
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear_pending_commit(index);
             return Err(err.into());
         }
         Ok(())

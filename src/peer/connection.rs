@@ -131,10 +131,11 @@ impl Connection {
     /// Reads and decodes the next peer wire message, enforcing [`MAX_FRAME_LEN`].
     ///
     /// This method is cancel-safe: partial reads remain buffered in `read_buf` if
-    /// dropped inside a `tokio::select!` branch.
+    /// dropped inside a `tokio::select!` branch. Inactivity timeouts are enforced
+    /// by the owning session loop so keepalive writes do not reset read deadlines.
     ///
     /// # Errors
-    /// Returns [`io::Error`] on EOF, timeout, oversized frame, or invalid message syntax.
+    /// Returns [`io::Error`] on EOF, oversized frame, or invalid message syntax.
     pub async fn read_message(&mut self) -> io::Result<Message> {
         loop {
             if let Some(message) = self.try_decode_frame()? {
@@ -145,15 +146,7 @@ impl Connection {
             if self.read_buf.capacity() - self.read_buf.len() < 4096 {
                 self.read_buf.reserve(8192);
             }
-            let n =
-                timeout(IO_TIMEOUT, self.stream.read_buf(&mut self.read_buf))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "message read timed out",
-                        )
-                    })??;
+            let n = self.stream.read_buf(&mut self.read_buf).await?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,

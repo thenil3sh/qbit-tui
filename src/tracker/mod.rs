@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::sync::OnceCell;
 use tracing::{debug, warn};
 
 use crate::{
@@ -8,6 +9,19 @@ use crate::{
     peer::{self, id::Id},
     torrent::{InfoHash, Metadata as Torrent},
 };
+
+static HTTP_CLIENT: OnceCell<reqwest::Client> = OnceCell::const_new();
+
+async fn shared_http_client() -> Result<&'static reqwest::Client> {
+    HTTP_CLIENT
+        .get_or_try_init(|| async {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .map_err(Error::from)
+        })
+        .await
+}
 
 pub mod error;
 pub mod response;
@@ -98,12 +112,21 @@ pub async fn announce_url(
     url: &str,
     params: &AnnounceParams,
 ) -> Result<Response> {
+    announce_url_raw(url, params).await.map(|(resp, _)| resp)
+}
+
+async fn announce_url_raw(
+    url: &str,
+    params: &AnnounceParams,
+) -> Result<(Response, Option<Bytes>)> {
     if url.starts_with("http://") || url.starts_with("https://") {
         let full_url = build_http_url(url, params);
         let bytes = fetch_tracker_bytes(&full_url).await?;
-        Response::try_from(bytes.as_ref())
+        let resp = Response::try_from(bytes.as_ref())?;
+        Ok((resp, Some(bytes)))
     } else if url.starts_with("udp://") {
-        udp::announce_udp(url, params).await
+        let resp = udp::announce_udp(url, params).await?;
+        Ok((resp, None))
     } else {
         Err(Error::UnsupportedScheme(url.to_string()))
     }
@@ -144,12 +167,13 @@ pub async fn announce(
 pub async fn load_cache_or_fetch_tracker(
     torrent: &Torrent,
 ) -> Result<Response> {
-    let cache = Cache::new(CacheType::TrackerResponse, torrent.info_hash)?;
-    if !cache.is_empty()
-        && let Ok(bytes) = cache.read()
+    let cache =
+        Cache::new(CacheType::TrackerResponse, torrent.info_hash).await?;
+    if !cache.is_empty().await
+        && let Ok(bytes) = cache.read().await
     {
         match Response::try_from(bytes.as_ref()) {
-            Ok(response) if cache.is_fresher_than(response.interval) => {
+            Ok(response) if cache.is_fresher_than(response.interval).await => {
                 debug!(info_hash = %torrent.info_hash, "using fresh cached tracker response");
                 return Ok(response);
             }
@@ -158,7 +182,7 @@ pub async fn load_cache_or_fetch_tracker(
             }
             Err(err) => {
                 warn!(info_hash = %torrent.info_hash, error = %err, "corrupted tracker cache; clearing");
-                let _ = cache.clear();
+                let _ = cache.clear().await;
             }
         }
     }
@@ -181,25 +205,14 @@ pub async fn load_cache_or_fetch_tracker(
 
     let mut last_err = Error::MissingTracker;
     for url in urls {
-        if url.starts_with("http://") || url.starts_with("https://") {
-            let full_url = build_http_url(url, &params);
-            match fetch_tracker_bytes(&full_url).await {
-                Ok(bytes) => match Response::try_from(bytes.as_ref()) {
-                    Ok(resp) => {
-                        let _ = cache.update(&bytes);
-                        return Ok(resp);
-                    }
-                    Err(e) => last_err = e,
-                },
-                Err(e) => last_err = e,
+        match announce_url_raw(url, &params).await {
+            Ok((resp, raw_bytes)) => {
+                if let Some(bytes) = raw_bytes {
+                    let _ = cache.update(&bytes).await;
+                }
+                return Ok(resp);
             }
-        } else if url.starts_with("udp://") {
-            match udp::announce_udp(url, &params).await {
-                Ok(resp) => return Ok(resp),
-                Err(e) => last_err = e,
-            }
-        } else {
-            last_err = Error::UnsupportedScheme(url.to_string());
+            Err(err) => last_err = err,
         }
     }
     Err(last_err)
@@ -213,9 +226,7 @@ pub async fn fetch_tracker_bytes<T>(url: T) -> Result<Bytes>
 where
     T: reqwest::IntoUrl,
 {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()?;
+    let client = shared_http_client().await?;
     let resp = client.get(url).send().await?;
     let status = resp.status();
     if !status.is_success() {

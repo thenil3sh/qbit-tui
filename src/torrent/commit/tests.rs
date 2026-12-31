@@ -1,8 +1,10 @@
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+};
 
 use serde_bytes::ByteBuf;
 use tempfile::TempDir;
-use tokio::sync::Mutex;
 
 use crate::torrent::{
     CommitJob, Committer, FileLayout, Info, InfoHash, Metadata, State,
@@ -23,7 +25,7 @@ where
         FileLayout::build(temp_dir.path(), &info).unwrap().atomic();
     let state = Arc::new(Mutex::new(state));
 
-    let committer =
+    let (committer, _handle) =
         Committer::new(state, info.info_hash, info, file_layout.clone());
     committer.init_storage().await.unwrap();
     let result = f(committer, file_layout).await;

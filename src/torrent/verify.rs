@@ -1,30 +1,34 @@
 use sha1::{Digest, Sha1};
 use tokio::fs;
 
-use crate::torrent::{
-    self, FileLayout, State, info::NormalisedInfo, storage::read_block,
+use crate::{
+    peer::Bitfield,
+    torrent::{
+        self, FileLayout, State, info::NormalisedInfo, storage::read_block,
+    },
 };
 
-/// Summary produced by [`verify_on_disk`].
+/// Summary produced by [`verify_on_disk`] and [`verify_pieces_on_disk`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifySummary {
     pub total_pieces: u32,
     pub verified_pieces: u32,
 }
 
-/// Checks every piece in `info` against existing files on disk (`final_path` or `part_path`),
-/// updating `state` to accurately reflect which pieces pass SHA-1 verification.
+/// Checks every piece in `info` against existing files on disk (`final_path` or `part_path`)
+/// without touching [`State`], returning `(VerifySummary, Bitfield)`.
 ///
 /// # Errors
-/// Returns [`torrent::Error`] if updating internal state fails.
-pub async fn verify_on_disk(
+/// Returns [`torrent::Error`] if `num_pieces` overflows `usize`.
+pub async fn verify_pieces_on_disk(
     info: &NormalisedInfo,
     layout: &FileLayout,
-    state: &mut State,
-) -> torrent::Result<VerifySummary> {
-    state.reset_progress();
-
+) -> torrent::Result<(VerifySummary, Bitfield)> {
     let total_pieces = info.num_pieces();
+    let bf_len = usize::try_from(total_pieces).map_err(|_| {
+        torrent::Error::InvalidTorrent("piece count exceeds usize")
+    })?;
+    let mut bitfield = Bitfield::new(bf_len);
     let mut verified_pieces = 0u32;
 
     // Quick pre-check: if none of the files exist on disk at all, skip hashing.
@@ -38,10 +42,13 @@ pub async fn verify_on_disk(
         }
     }
     if !any_exists {
-        return Ok(VerifySummary {
-            total_pieces,
-            verified_pieces: 0,
-        });
+        return Ok((
+            VerifySummary {
+                total_pieces,
+                verified_pieces: 0,
+            },
+            bitfield,
+        ));
     }
 
     for index in 0..total_pieces {
@@ -61,16 +68,34 @@ pub async fn verify_on_disk(
         hasher.update(&bytes);
         let actual: [u8; 20] = hasher.finalize().into();
 
-        if &actual == expected_hash && state.mark_piece_complete(index).is_ok()
-        {
+        if &actual == expected_hash && bitfield.update(index).is_ok() {
             verified_pieces += 1;
         }
     }
 
-    Ok(VerifySummary {
-        total_pieces,
-        verified_pieces,
-    })
+    Ok((
+        VerifySummary {
+            total_pieces,
+            verified_pieces,
+        },
+        bitfield,
+    ))
+}
+
+/// Checks every piece in `info` against existing files on disk (`final_path` or `part_path`),
+/// updating `state` to accurately reflect which pieces pass SHA-1 verification.
+///
+/// # Errors
+/// Returns [`torrent::Error`] if updating internal state fails.
+pub async fn verify_on_disk(
+    info: &NormalisedInfo,
+    layout: &FileLayout,
+    state: &mut State,
+) -> torrent::Result<VerifySummary> {
+    state.reset_progress();
+    let (summary, bitfield) = verify_pieces_on_disk(info, layout).await?;
+    state.apply_verified_bitfield(bitfield);
+    Ok(summary)
 }
 
 #[cfg(test)]

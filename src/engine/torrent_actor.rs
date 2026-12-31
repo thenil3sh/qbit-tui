@@ -1,13 +1,13 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use tokio::{
     fs,
-    sync::{Mutex, broadcast::error::RecvError, mpsc, watch},
+    sync::{broadcast::error::RecvError, mpsc, watch},
     task::{JoinHandle, JoinSet},
     time::{MissedTickBehavior, timeout},
 };
@@ -27,8 +27,9 @@ use crate::{
         choking::{ChokeCoordinator, PeerMetrics},
     },
     torrent::{
-        CommitEvent, CommitJob, Committer, FileLayout, Metadata, PiecePicker,
-        State, info::NormalisedInfo, storage::finalize_layout, verify_on_disk,
+        CommitEvent, Committer, CommitterHandle, FileLayout, Metadata,
+        PiecePicker, State, info::NormalisedInfo, storage::finalize_layout,
+        verify_pieces_on_disk,
     },
     tracker::{self, AnnounceParams, TrackerEvent},
 };
@@ -75,7 +76,7 @@ pub struct TorrentActor {
     candidate_peers: VecDeque<Peer>,
     cooldowns: HashMap<SocketAddr, Instant>,
 
-    committer_tx: Option<mpsc::Sender<CommitJob>>,
+    committer_client: Option<CommitterHandle>,
     committer_shutdown_tx: Option<watch::Sender<bool>>,
     committer_handle: Option<JoinHandle<()>>,
     commit_rx: Option<tokio::sync::broadcast::Receiver<CommitEvent>>,
@@ -137,7 +138,7 @@ impl TorrentActor {
             dialing_addrs: HashSet::new(),
             candidate_peers: VecDeque::new(),
             cooldowns: HashMap::new(),
-            committer_tx: None,
+            committer_client: None,
             committer_shutdown_tx: None,
             committer_handle: None,
             commit_rx: None,
@@ -174,7 +175,11 @@ impl TorrentActor {
             self.run_recheck().await;
         }
 
-        let is_complete = self.state.lock().await.is_complete();
+        let is_complete = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_complete();
         if is_complete {
             self.announced_completed = true;
             if self.config.no_seed {
@@ -187,7 +192,7 @@ impl TorrentActor {
             self.status = TorrentStatus::Downloading;
             self.start_swarm().await;
         }
-        self.publish_snapshot().await;
+        self.publish_snapshot();
 
         let mut fast_tick = tokio::time::interval(Duration::from_secs(1));
         fast_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -247,7 +252,7 @@ impl TorrentActor {
                 if self.status != TorrentStatus::Paused {
                     self.stop_swarm(true).await;
                     self.status = TorrentStatus::Paused;
-                    self.publish_snapshot().await;
+                    self.publish_snapshot();
                 }
                 true
             }
@@ -256,7 +261,11 @@ impl TorrentActor {
                     self.status,
                     TorrentStatus::Paused | TorrentStatus::Error(_)
                 ) {
-                    let complete = self.state.lock().await.is_complete();
+                    let complete = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_complete();
                     if complete && self.config.no_seed {
                         self.status = TorrentStatus::Completed;
                     } else {
@@ -267,7 +276,7 @@ impl TorrentActor {
                         };
                         self.start_swarm().await;
                     }
-                    self.publish_snapshot().await;
+                    self.publish_snapshot();
                 }
                 true
             }
@@ -280,9 +289,13 @@ impl TorrentActor {
                     self.stop_swarm(false).await;
                 }
                 self.status = TorrentStatus::Checking;
-                self.publish_snapshot().await;
+                self.publish_snapshot();
                 self.run_recheck().await;
-                let complete = self.state.lock().await.is_complete();
+                let complete = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_complete();
                 if complete && self.config.no_seed {
                     self.status = TorrentStatus::Completed;
                 } else if was_running {
@@ -295,7 +308,7 @@ impl TorrentActor {
                 } else {
                     self.status = TorrentStatus::Paused;
                 }
-                self.publish_snapshot().await;
+                self.publish_snapshot();
                 true
             }
             Some(ActorCommand::InboundPeer(conn)) => {
@@ -335,7 +348,10 @@ impl TorrentActor {
             Ok(CommitEvent::PieceCommit(idx)) => {
                 self.choker.broadcast_cancel(idx);
                 let complete = {
-                    let guard = self.state.lock().await;
+                    let guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
                     guard.is_complete()
                 };
                 if complete && !self.announced_completed {
@@ -349,7 +365,7 @@ impl TorrentActor {
                         self.status = TorrentStatus::Seeding;
                     }
                 }
-                self.publish_snapshot().await;
+                self.publish_snapshot();
             }
             Ok(CommitEvent::FailedCommit) => {
                 warn!(info_hash = %self.info.info_hash, "piece commit failed");
@@ -387,7 +403,7 @@ impl TorrentActor {
                 self.status = TorrentStatus::Completed;
             }
         }
-        self.publish_snapshot().await;
+        self.publish_snapshot();
     }
 
     fn unregister_session(&mut self, session_id: u64, addr: SocketAddr) {
@@ -438,20 +454,21 @@ impl TorrentActor {
     }
 
     async fn run_recheck(&self) {
-        let result = {
-            let mut guard = self.state.lock().await;
-            let res =
-                verify_on_disk(&self.info, &self.layout, &mut guard).await;
-            if res.is_ok() {
-                let _ = guard.save().await;
-            }
-            let complete = guard.is_complete();
-            drop(guard);
-            res.map(|summary| (summary, complete))
-        };
-
-        match result {
-            Ok((summary, complete)) => {
+        match verify_pieces_on_disk(&self.info, &self.layout).await {
+            Ok((summary, bitfield)) => {
+                let (bytes_res, complete) = {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard.apply_verified_bitfield(bitfield);
+                    let complete = guard.is_complete();
+                    (guard.to_bytes(), complete)
+                };
+                if let Ok(bytes) = bytes_res {
+                    let _ =
+                        State::save_bytes(&self.info.info_hash, &bytes).await;
+                }
                 info!(
                     info_hash = %self.info.info_hash,
                     verified = summary.verified_pieces,
@@ -472,14 +489,13 @@ impl TorrentActor {
 
     async fn start_swarm(&mut self) {
         if self.committer_handle.is_none() {
-            let mut committer = Committer::new(
+            let (mut committer, committer_client) = Committer::new(
                 self.state.clone(),
                 self.info.info_hash,
                 self.info.clone(),
                 self.layout.clone(),
             );
-            let tx = committer.sender();
-            let rx = committer.listener();
+            let rx = committer_client.subscribe();
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
             let handle = tokio::spawn(async move {
@@ -489,7 +505,7 @@ impl TorrentActor {
                 }
             });
 
-            self.committer_tx = Some(tx);
+            self.committer_client = Some(committer_client);
             self.committer_shutdown_tx = Some(shutdown_tx);
             self.committer_handle = Some(handle);
             self.commit_rx = Some(rx);
@@ -526,14 +542,28 @@ impl TorrentActor {
         if let Some(tx) = self.committer_shutdown_tx.take() {
             let _ = tx.send(true);
         }
-        self.committer_tx = None;
+        self.committer_client = None;
         self.commit_rx = None;
         if let Some(handle) = self.committer_handle.take() {
             let _ = handle.await;
         }
 
-        if let Err(err) = self.state.lock().await.save().await {
-            warn!(info_hash = %self.info.info_hash, error = %err, "failed saving state on stop");
+        let state_bytes = {
+            let state =
+                self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.to_bytes()
+        };
+        match state_bytes {
+            Ok(bytes) => {
+                if let Err(err) =
+                    State::save_bytes(&self.info.info_hash, &bytes).await
+                {
+                    warn!(info_hash = %self.info.info_hash, error = %err, "failed saving state on stop");
+                }
+            }
+            Err(err) => {
+                warn!(info_hash = %self.info.info_hash, error = %err, "failed serializing state on stop");
+            }
         }
 
         if send_stopped {
@@ -548,7 +578,8 @@ impl TorrentActor {
         }
 
         let left = {
-            let state = self.state.lock().await;
+            let state =
+                self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let remaining_pieces = state.num_pieces().saturating_sub(
                 u32::try_from(state.completed_pieces()).unwrap_or(u32::MAX),
             );
@@ -641,16 +672,11 @@ impl TorrentActor {
     }
 
     fn attach_connection(&mut self, conn: Connection) {
-        let Some(commit_tx) = self.committer_tx.clone() else {
+        let Some(client) = self.committer_client.as_ref() else {
             return;
         };
-        let Some(commit_rx) = self
-            .commit_rx
-            .as_ref()
-            .map(tokio::sync::broadcast::Receiver::resubscribe)
-        else {
-            return;
-        };
+        let commit_tx = client.sender();
+        let commit_rx = client.subscribe();
         let addr = conn.peer.socket_addr();
         if self.active_addrs.contains(&addr)
             || self.active_addrs.len() >= self.config.max_peers
@@ -687,8 +713,8 @@ impl TorrentActor {
         });
     }
 
-    async fn publish_snapshot(&self) {
-        let state = self.state.lock().await;
+    fn publish_snapshot(&self) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let metrics = self.choker.metrics_snapshot();
         let snap = Self::build_snapshot_from(
             &self.info,

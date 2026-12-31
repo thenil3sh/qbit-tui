@@ -113,6 +113,18 @@ impl Metadata {
         Self::from_bytes(&bytes)
     }
 
+    /// Asynchronously reads and parses a `.torrent` file from disk.
+    ///
+    /// # Errors
+    /// Returns [`torrent::Error::Io`] if reading the file fails, or bencode errors
+    /// if the file is malformed.
+    pub async fn from_file_async<T: AsRef<Path>>(
+        file: T,
+    ) -> torrent::Result<Self> {
+        let bytes = tokio::fs::read(file.as_ref()).await?;
+        Self::from_bytes(&bytes)
+    }
+
     /// Parses bencoded `.torrent` bytes in a single pass, extracting raw `info`
     /// bytes and computing `info_hash`.
     ///

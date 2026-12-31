@@ -1,3 +1,5 @@
+use std::sync::PoisonError;
+
 use bytes::Bytes;
 use tracing::{debug, trace, warn};
 
@@ -42,7 +44,7 @@ impl Session {
             Event::PeerNotInterested => {
                 self.pending_uploads.clear();
             }
-            Event::ChokedMe => self.handle_choked_me().await,
+            Event::ChokedMe => self.handle_choked_me(),
             Event::PieceRequested {
                 index,
                 offset,
@@ -76,7 +78,8 @@ impl Session {
 
     pub(crate) async fn send_bitfield(&mut self) -> session::Result<()> {
         let bytes = {
-            let state = self.state.lock().await;
+            let state =
+                self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.bitfield().as_bytes().to_vec()
         };
         if !bytes.is_empty() {
@@ -95,7 +98,7 @@ impl Session {
             return Ok(());
         }
         while let Some(req) = self.pending_uploads.pop_front() {
-            if !self.is_valid_block(req.index, req.offset, req.length).await {
+            if !self.is_valid_block(req.index, req.offset, req.length) {
                 continue;
             }
             match read_block(
@@ -132,12 +135,15 @@ impl Session {
         Ok(())
     }
 
-    async fn handle_choked_me(&mut self) {
+    fn handle_choked_me(&mut self) {
         self.flags.set_is_choking(true);
         self.sync_metrics_flags();
         if let Some(piece) = self.current_piece.take() {
             if !self.current_piece_endgame {
-                self.state.lock().await.remove_in_flight(piece.index());
+                self.state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove_in_flight(piece.index());
             }
             self.current_piece_endgame = false;
         }
@@ -185,7 +191,10 @@ impl Session {
                 warn!(peer = %self.connection.peer.ip, index, "piece SHA-1 verification failed");
                 let _ = self.current_piece.take();
                 if !self.current_piece_endgame {
-                    self.state.lock().await.remove_in_flight(index);
+                    self.state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove_in_flight(index);
                 }
                 self.current_piece_endgame = false;
                 self.bad_piece_strikes =
@@ -198,7 +207,7 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) async fn handle_message(
+    pub(crate) fn handle_message(
         &mut self,
         message: Message,
     ) -> session::Result<Event> {
@@ -213,12 +222,16 @@ impl Session {
                 self.bit_field
                     .update_from_peer(&x)
                     .map_err(|_| Error::ProtocolViolation)?;
-                let mut picker = self.picker.lock().await;
-                if let Some(prev) = old_bf {
-                    picker.on_peer_disconnect(&prev);
+                {
+                    let mut picker = self
+                        .picker
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(prev) = old_bf {
+                        picker.on_peer_disconnect(&prev);
+                    }
+                    picker.on_peer_bitfield(&self.bit_field);
                 }
-                picker.on_peer_bitfield(&self.bit_field);
-                drop(picker);
                 Ok(Event::BitFieldUpdated)
             }
             Message::Choke => {
@@ -236,7 +249,7 @@ impl Session {
                 offset,
                 length,
             } => {
-                if !self.is_valid_block(index, offset, length).await {
+                if !self.is_valid_block(index, offset, length) {
                     return Ok(Event::Ignore);
                 }
                 Ok(Event::PieceRequested {
@@ -257,7 +270,10 @@ impl Session {
             Message::Have(x) => {
                 let was_set = self.update_bitfield(x)?;
                 if !was_set {
-                    self.picker.lock().await.on_peer_have(x);
+                    self.picker
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .on_peer_have(x);
                 }
                 Ok(Event::Have)
             }

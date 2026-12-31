@@ -1,9 +1,15 @@
-use std::{io::SeekFrom, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io::SeekFrom,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use tokio::{
     fs,
     io::{self, AsyncSeekExt, AsyncWriteExt},
-    sync::{Mutex, broadcast, mpsc},
+    sync::{broadcast, mpsc, watch},
 };
 use tracing::{debug, info, warn};
 
@@ -15,14 +21,38 @@ use crate::torrent::{
     storage::finalize_layout,
 };
 
-pub struct Committer {
+/// Cloneable client handle for queueing [`Job`] writes and subscribing to [`Event`]s.
+///
+/// Dropping all [`CommitterHandle`]s and cloned senders closes the job channel,
+/// allowing [`Committer::run`] to exit naturally.
+#[derive(Clone)]
+pub struct CommitterHandle {
     sender: mpsc::Sender<Job>,
+    broadcast: broadcast::Sender<Event>,
+}
+
+impl CommitterHandle {
+    /// Returns a cloned sender for queueing [`Job`] writes.
+    #[must_use]
+    pub fn sender(&self) -> mpsc::Sender<Job> {
+        self.sender.clone()
+    }
+
+    /// Subscribes a receiver for [`commit::Event`] notifications.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.broadcast.subscribe()
+    }
+}
+
+pub struct Committer {
     receiver: mpsc::Receiver<Job>,
     state: Arc<Mutex<torrent::State>>,
     pub(crate) info_hash: InfoHash,
     pub(in crate::torrent::commit) info: Arc<NormalisedInfo>,
     broadcast: broadcast::Sender<commit::Event>,
     file_layout: Arc<FileLayout>,
+    open_files: HashMap<PathBuf, fs::File>,
 }
 
 pub async fn init_file<T>(file_path: T, length: u64) -> io::Result<()>
@@ -56,30 +86,23 @@ impl Committer {
         info_hash: InfoHash,
         info: Arc<NormalisedInfo>,
         file_layout: Arc<FileLayout>,
-    ) -> Self {
+    ) -> (Self, CommitterHandle) {
         let (sender, receiver) = mpsc::channel(16);
         let (broadcast, _) = broadcast::channel(64);
-        Self {
+        let handle = CommitterHandle {
             sender,
+            broadcast: broadcast.clone(),
+        };
+        let committer = Self {
             receiver,
             state,
             info_hash,
             info,
             broadcast,
             file_layout,
-        }
-    }
-
-    /// Subscribes a receiver for [`commit::Event`] notifications.
-    #[must_use]
-    pub fn listener(&self) -> broadcast::Receiver<commit::Event> {
-        self.broadcast.subscribe()
-    }
-
-    /// Returns a cloned sender for queueing [`Job`] writes.
-    #[must_use]
-    pub fn sender(&self) -> mpsc::Sender<Job> {
-        self.sender.clone()
+            open_files: HashMap::new(),
+        };
+        (committer, handle)
     }
 
     /// Allocates `.qbit.part` storage files for any files not yet finalized.
@@ -142,16 +165,33 @@ impl Committer {
                 .get(start..end)
                 .ok_or(Error::InvalidPieceIndex(job.index))?;
 
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&file.part_path)
-                .await?;
+            let f = if let Some(cached) =
+                self.open_files.get_mut(&file.part_path)
+            {
+                cached
+            } else {
+                let opened = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&file.part_path)
+                    .await?;
+                self.open_files
+                    .entry(file.part_path.clone())
+                    .or_insert(opened)
+            };
 
-            f.seek(SeekFrom::Start(file_offset)).await?;
-            f.write_all(slice).await?;
-            f.flush().await?;
+            let write_res = async {
+                f.seek(SeekFrom::Start(file_offset)).await?;
+                f.write_all(slice).await?;
+                f.flush().await
+            }
+            .await;
+
+            if let Err(err) = write_res {
+                self.open_files.remove(&file.part_path);
+                return Err(err.into());
+            }
         }
 
         Ok(())
@@ -162,13 +202,21 @@ impl Committer {
     ///
     /// # Errors
     /// Returns [`Error`] if updating state, persisting CBOR, or finalizing files fails.
-    pub async fn update_save_state(&self, index: u32) -> commit::Result<bool> {
-        let is_complete = {
-            let mut state = self.state.lock().await;
+    pub async fn update_save_state(
+        &mut self,
+        index: u32,
+    ) -> commit::Result<bool> {
+        let (bytes, is_complete) = {
+            let mut state =
+                self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.mark_piece_complete(index)?;
-            state.save().await?;
-            state.is_complete()
+            let bytes = state.to_bytes()?;
+            let complete = state.is_complete();
+            drop(state);
+            (bytes, complete)
         };
+
+        torrent::State::save_bytes(&self.info_hash, &bytes).await?;
 
         if is_complete {
             self.finalize_files().await?;
@@ -176,11 +224,13 @@ impl Committer {
         Ok(is_complete)
     }
 
-    /// Atomically renames completed `.qbit.part` files to their final paths.
+    /// Closes any cached write handles and atomically renames completed
+    /// `.qbit.part` files to their final paths.
     ///
     /// # Errors
     /// Returns [`Error::Io`] if renaming fails.
-    pub async fn finalize_files(&self) -> commit::Result<()> {
+    pub async fn finalize_files(&mut self) -> commit::Result<()> {
+        self.open_files.clear();
         finalize_layout(&self.file_layout).await?;
         info!(info_hash = %self.info_hash, "torrent finalized on disk");
         Ok(())
@@ -188,12 +238,20 @@ impl Committer {
 
     /// Committer runtime loop: initializes storage, commits queued pieces with retries,
     /// persists state, finalizes completed downloads, and broadcasts [`Event`]s.
+    /// Exits once all [`CommitterHandle`]s and job senders have been dropped.
     ///
     /// # Errors
     /// Returns [`Error`] if storage initialization or state saving fails.
     pub async fn run(&mut self) -> commit::Result<()> {
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-        self.run_with_shutdown(rx).await
+        self.init_storage().await?;
+
+        while let Some(job) = self.receiver.recv().await {
+            self.process_job(&job).await?;
+        }
+
+        self.open_files.clear();
+        debug!("committer exiting cleanly on channel close");
+        Ok(())
     }
 
     /// Committer runtime loop with cooperative shutdown support.
@@ -204,7 +262,7 @@ impl Committer {
     /// Returns [`Error`] if storage initialization or state saving fails.
     pub async fn run_with_shutdown(
         &mut self,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        mut shutdown: watch::Receiver<bool>,
     ) -> commit::Result<()> {
         self.init_storage().await?;
 
@@ -229,13 +287,15 @@ impl Committer {
             self.process_job(&job).await?;
         }
 
+        self.open_files.clear();
         debug!("committer exiting cleanly");
         Ok(())
     }
 
     async fn process_job(&mut self, job: &Job) -> commit::Result<()> {
         {
-            let state = self.state.lock().await;
+            let state =
+                self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.have_piece(job.index) {
                 debug!(
                     index = job.index,
@@ -269,7 +329,10 @@ impl Committer {
             self.update_save_state(job.index).await?;
             let _ = self.broadcast.send(Event::PieceCommit(job.index));
         } else {
-            self.state.lock().await.clear_pending_commit(job.index);
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear_pending_commit(job.index);
             let _ = self.broadcast.send(Event::FailedCommit);
         }
         Ok(())

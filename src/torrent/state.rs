@@ -2,7 +2,7 @@ use std::{collections::HashSet, ffi::OsString, io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tokio::{
-    fs::{self, File, create_dir_all},
+    fs::{self, File},
     io::AsyncReadExt,
 };
 use tracing::warn;
@@ -71,7 +71,7 @@ impl State {
         info_hash: &InfoHash,
         expected_pieces: u32,
     ) -> io::Result<Self> {
-        let path = Self::path(info_hash).await?;
+        let path = Self::path(info_hash)?;
         let mut file = File::open(path).await?;
         let mut state = Self::from_file(&mut file).await?;
         let expected_len = usize::try_from(expected_pieces).map_err(|_| {
@@ -107,11 +107,46 @@ impl State {
     }
 
     /// Serializes state into CBOR bytes.
-    fn to_bytes(&self) -> io::Result<Vec<u8>> {
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] if CBOR serialization fails.
+    pub fn to_bytes(&self) -> io::Result<Vec<u8>> {
         let mut buffer = Vec::new();
         ciborium::ser::into_writer(self, &mut buffer)
             .map_err(|x| io::Error::new(io::ErrorKind::InvalidData, x))?;
         Ok(buffer)
+    }
+
+    /// Atomically persists serialized state bytes to `<state_dir>/qbit/<info_hash>/state.cbor`,
+    /// cleaning up the `.tmp` staging file if writing or renaming fails.
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] if directory creation, temporary file writing, or renaming fails.
+    pub async fn save_bytes(
+        info_hash: &InfoHash,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let path = Self::path(info_hash)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).await?;
+        }
+
+        let mut tmp_os = OsString::from(path.as_os_str());
+        tmp_os.push(".tmp");
+        let tmp = PathBuf::from(tmp_os);
+
+        if let Err(err) = fs::write(&tmp, bytes).await {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp, &path).await {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+
+        Ok(())
     }
 
     /// Atomically persists the state to `<state_dir>/qbit/<info_hash>/state.cbor`.
@@ -119,19 +154,11 @@ impl State {
     /// # Errors
     /// Returns [`io::Error`] if serialization, temporary file writing, or renaming fails.
     pub async fn save(&self) -> io::Result<()> {
-        let path = Self::path(&self.info_hash).await?;
-        let mut tmp_os = OsString::from(path.as_os_str());
-        tmp_os.push(".tmp");
-        let tmp = PathBuf::from(tmp_os);
-
         let bytes = self.to_bytes()?;
-        fs::write(&tmp, bytes).await?;
-        fs::rename(tmp, path).await?;
-
-        Ok(())
+        Self::save_bytes(&self.info_hash, &bytes).await
     }
 
-    async fn path(info_hash: &InfoHash) -> io::Result<PathBuf> {
+    fn path(info_hash: &InfoHash) -> io::Result<PathBuf> {
         let base = dirs::state_dir()
             .or_else(dirs::data_local_dir)
             .or_else(dirs::data_dir)
@@ -141,10 +168,10 @@ impl State {
                     "state directory not found",
                 )
             })?;
-        let dir = base.join("qbit").join(info_hash.to_string());
-
-        create_dir_all(&dir).await?;
-        Ok(dir.join("state.cbor"))
+        Ok(base
+            .join("qbit")
+            .join(info_hash.to_string())
+            .join("state.cbor"))
     }
 
     pub(crate) fn remove_in_flight(&mut self, piece: u32) {
@@ -197,6 +224,15 @@ impl State {
         let len = usize::try_from(self.num_pieces).unwrap_or(0);
         self.bit_field = Bitfield::new(len);
         self.downloaded = 0;
+        self.in_flight.clear();
+        self.pending_commit.clear();
+    }
+
+    /// Replaces progress with a freshly verified [`Bitfield`], clearing all
+    /// in-flight and pending-commit reservations.
+    pub fn apply_verified_bitfield(&mut self, bitfield: Bitfield) {
+        self.downloaded = bitfield.count_ones();
+        self.bit_field = bitfield;
         self.in_flight.clear();
         self.pending_commit.clear();
     }
@@ -382,8 +418,8 @@ mod tests {
     async fn reading_a_corrupted_state() {
         let metadata = Metadata::fake();
         let state = with_temp_dir(|| async {
-            let path = State::path(&metadata.info_hash).await.unwrap();
-
+            let path = State::path(&metadata.info_hash).unwrap();
+            fs::create_dir_all(path.parent().unwrap()).await.unwrap();
             fs::write(path, b"Definitely not a valid cbor")
                 .await
                 .unwrap();

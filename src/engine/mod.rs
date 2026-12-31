@@ -89,7 +89,7 @@ impl EngineHandle {
         &self,
         path: impl AsRef<Path>,
     ) -> Result<InfoHash> {
-        let metadata = Metadata::from_file(path.as_ref())?;
+        let metadata = Metadata::from_file_async(path.as_ref()).await?;
         self.add_metadata(metadata).await
     }
 

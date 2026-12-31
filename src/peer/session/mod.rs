@@ -13,13 +13,18 @@ pub(crate) use piece::Piece;
 
 #[cfg(test)]
 mod tests {
-    use std::{env, net::Ipv4Addr, sync::Arc, time::Duration};
+    use std::{
+        env,
+        net::Ipv4Addr,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use serde_bytes::ByteBuf;
     use serial_test::serial;
     use sha1::{Digest, Sha1};
     use tempfile::TempDir;
-    use tokio::{fs, net::TcpListener, sync::Mutex, time::timeout};
+    use tokio::{fs, net::TcpListener, time::timeout};
 
     use super::Session;
     use crate::{
@@ -98,7 +103,7 @@ mod tests {
         }
         assert!(seeder_state.is_complete());
         let seeder_state = Arc::new(Mutex::new(seeder_state));
-        let seeder_committer = Committer::new(
+        let (_seeder_committer, seeder_committer_handle) = Committer::new(
             seeder_state.clone(),
             seeder_hash,
             seeder_info.clone(),
@@ -116,7 +121,7 @@ mod tests {
         let leecher_state = Arc::new(Mutex::new(
             State::try_from(leecher_info.as_ref()).unwrap(),
         ));
-        let mut leecher_committer = Committer::new(
+        let (mut leecher_committer, leecher_committer_handle) = Committer::new(
             leecher_state.clone(),
             seeder_hash,
             leecher_info.clone(),
@@ -127,8 +132,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let seeder_task = tokio::spawn({
-            let seeder_rx = seeder_committer.listener();
-            let seeder_tx = seeder_committer.sender();
+            let seeder_rx = seeder_committer_handle.subscribe();
+            let seeder_tx = seeder_committer_handle.sender();
             async move {
                 let (sock, peer_addr) = listener.accept().await.unwrap();
                 let mut conn = Connection::from_stream(
@@ -153,8 +158,9 @@ mod tests {
             }
         });
 
-        let leecher_rx = leecher_committer.listener();
-        let leecher_tx = leecher_committer.sender();
+        let leecher_rx = leecher_committer_handle.subscribe();
+        let leecher_tx = leecher_committer_handle.sender();
+        drop(leecher_committer_handle);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let committer_handle = tokio::spawn(async move {
             leecher_committer
@@ -188,7 +194,7 @@ mod tests {
         // Wait until leecher finishes all pieces and committer finalizes files
         timeout(Duration::from_secs(5), async {
             loop {
-                if leecher_state.lock().await.is_complete()
+                if leecher_state.lock().unwrap().is_complete()
                     && leecher_layout
                         .files()
                         .iter()

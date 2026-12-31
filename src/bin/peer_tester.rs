@@ -1,4 +1,11 @@
-use std::{env, sync::Arc, time::Duration};
+use std::{
+    env,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use qbit::{
     peer::{Handshake, PeerSession},
@@ -11,8 +18,8 @@ use tokio::{sync::Mutex, task::JoinSet, time::timeout};
 async fn main() -> anyhow::Result<()> {
     let torrent = Arc::new(Metadata::from_file("test/debian.torrent")?);
     let info = NormalisedInfo::try_from(torrent.as_ref())?.atomic();
-    let state: Arc<Mutex<State>> =
-        Arc::new(Mutex::new(State::load_or_new_for_info(&info).await?));
+    let state: Arc<StdMutex<State>> =
+        Arc::new(StdMutex::new(State::load_or_new_for_info(&info).await?));
     let out_dir = env::current_dir()?;
     let file_layout = Arc::new(FileLayout::build(&out_dir, &info)?);
     let peers: tracker::Response =
@@ -20,7 +27,7 @@ async fn main() -> anyhow::Result<()> {
 
     let connection_list = Arc::new(Mutex::new(Vec::new()));
     let mut join_set = JoinSet::new();
-    let mut committer = Committer::new(
+    let (mut committer, committer_handle) = Committer::new(
         state.clone(),
         torrent.info_hash,
         info.clone(),
@@ -59,15 +66,15 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let mut join_set = JoinSet::new();
-    let count = Arc::new(Mutex::new(0usize));
+    let count = Arc::new(AtomicUsize::new(0));
     for conn in connection_list {
         join_set.spawn({
             let state = state.clone();
             let info = info.clone();
             let file_layout = file_layout.clone();
             let count = count.clone();
-            let receiver = committer.listener();
-            let sender = committer.sender();
+            let receiver = committer_handle.subscribe();
+            let sender = committer_handle.sender();
             async move {
                 let mut session = PeerSession::new(
                     conn,
@@ -80,10 +87,11 @@ async fn main() -> anyhow::Result<()> {
                 if let Err(x) = session.run().await {
                     eprintln!("\x1b[033mSession Error {x:?}\x1b[0m");
                 }
-                *count.lock().await += 1;
+                count.fetch_add(1, Ordering::Relaxed);
             }
         });
     }
+    drop(committer_handle);
 
     join_set.spawn(async move {
         if let Err(err) = committer.run().await {
@@ -92,6 +100,9 @@ async fn main() -> anyhow::Result<()> {
     });
 
     join_set.join_all().await;
-    eprintln!("All connections closed, {} failed", count.lock().await);
+    eprintln!(
+        "All connections closed, {} failed",
+        count.load(Ordering::Relaxed)
+    );
     Ok(())
 }

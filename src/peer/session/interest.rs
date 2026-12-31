@@ -1,3 +1,5 @@
+use std::sync::PoisonError;
+
 use crate::peer::{
     PeerSession as Session,
     session::{self, Error},
@@ -8,12 +10,12 @@ const MAX_SERVED_BLOCK_LEN: u32 = 32 * 1024;
 impl Session {
     /// Selects and reserves an interesting piece using the shared [`PiecePicker`].
     /// Returns `Some((index, is_endgame))` or `None` if no piece is currently selectable.
-    pub(crate) async fn reserve_interesting_piece(
-        &self,
-    ) -> Option<(u32, bool)> {
-        let mut state = self.state.lock().await;
+    pub(crate) fn reserve_interesting_piece(&self) -> Option<(u32, bool)> {
+        let mut state =
+            self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let picked = {
-            let picker = self.picker.lock().await;
+            let picker =
+                self.picker.lock().unwrap_or_else(PoisonError::into_inner);
             picker.pick_next(&self.bit_field, &state)
         };
         let (piece, is_endgame) = picked?;
@@ -34,14 +36,15 @@ impl Session {
     }
 
     /// Checks whether the peer has any piece that we have not yet completed.
-    pub(crate) async fn should_be_interested(&self) -> bool {
-        let my_state = self.state.lock().await;
+    pub(crate) fn should_be_interested(&self) -> bool {
+        let my_state =
+            self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.bit_field.has_any(my_state.bitfield())
     }
 
     /// Validates an incoming `Request { index, offset, length }` against choking state,
     /// torrent piece bounds, max allowed block size, and our completed bitfield.
-    pub(crate) async fn is_valid_block(
+    pub(crate) fn is_valid_block(
         &self,
         index: u32,
         offset: u32,
@@ -62,7 +65,7 @@ impl Session {
         if end > piece_len {
             return false;
         }
-        let state = self.state.lock().await;
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.have_piece(index)
     }
 }
