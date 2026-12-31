@@ -77,6 +77,9 @@ impl Session {
                 .current_piece
                 .as_ref()
                 .and_then(|p| p.request_deadline(snub_timeout));
+            let wait_piece_release = self.current_piece.is_none()
+                && !self.flags.is_choking()
+                && self.flags.am_interested();
 
             let step: session::Result<bool> = tokio::select! {
                 message = self.connection.read_message() => {
@@ -87,6 +90,9 @@ impl Session {
                 }
                 cmd = next_coordinator_cmd(self.cmd_rx.as_mut()) => {
                     self.handle_coordinator_cmd(cmd).await
+                }
+                res = self.piece_released_rx.changed(), if wait_piece_release => {
+                    Ok(res.is_ok())
                 }
                 _ = keepalive.tick() => {
                     self.connection.send(Message::KeepAlive).await.map(|()| true)
@@ -259,12 +265,16 @@ impl Session {
             return Ok(());
         }
 
-        if self.current_piece.is_none()
-            && let Some((index, is_endgame)) = self.reserve_interesting_piece()
-            && let Some(piece_len) = self.torrent_info.piece_len(index)
-        {
-            self.current_piece = Some(Piece::new(index, piece_len));
-            self.current_piece_endgame = is_endgame;
+        if self.current_piece.is_none() {
+            // Mark current release generation seen before reading `state` so a
+            // concurrent `remove_in_flight` + `send(())` cannot be missed.
+            self.piece_released_rx.mark_unchanged();
+            if let Some((index, is_endgame)) = self.reserve_interesting_piece()
+                && let Some(piece_len) = self.torrent_info.piece_len(index)
+            {
+                self.current_piece = Some(Piece::new(index, piece_len));
+                self.current_piece_endgame = is_endgame;
+            }
         }
 
         self.pump_requests().await

@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::{
     peer::{
@@ -53,6 +53,8 @@ pub struct CoordinatorHandles {
     pub metrics: Arc<PeerMetrics>,
     /// Command receiver driven by `ChokeCoordinator`.
     pub cmd_rx: mpsc::Receiver<SessionCommand>,
+    /// Shared wakeup signal fired when a non-endgame `in_flight` piece is released without committing.
+    pub piece_released_tx: watch::Sender<()>,
 }
 
 /// Asynchronous peer wire session managing BEP-3 download and upload state.
@@ -73,6 +75,8 @@ pub struct Session {
     pub(crate) flags: PeerWireFlags,
     pub(crate) bit_field: Bitfield,
     pub(crate) bad_piece_strikes: u8,
+    pub(crate) piece_released_tx: watch::Sender<()>,
+    pub(crate) piece_released_rx: watch::Receiver<()>,
 }
 
 impl Session {
@@ -92,6 +96,7 @@ impl Session {
             connection.peer.socket_addr(),
             connection.peer.id,
         ));
+        let (piece_released_tx, piece_released_rx) = watch::channel(());
         Self {
             commit_tx,
             commit_rx,
@@ -109,6 +114,8 @@ impl Session {
             flags: PeerWireFlags::INITIAL,
             bit_field: Bitfield::new(usize::try_from(num_pieces).unwrap_or(0)),
             bad_piece_strikes: 0,
+            piece_released_tx,
+            piece_released_rx,
         }
     }
 
@@ -123,6 +130,7 @@ impl Session {
     ) -> Self {
         let num_pieces =
             usize::try_from(ctx.torrent_info.num_pieces()).unwrap_or(0);
+        let piece_released_rx = coord.piece_released_tx.subscribe();
         Self {
             commit_tx: ctx.commit_tx,
             commit_rx: ctx.commit_rx,
@@ -140,6 +148,8 @@ impl Session {
             flags: PeerWireFlags::INITIAL,
             bit_field: Bitfield::new(num_pieces),
             bad_piece_strikes: 0,
+            piece_released_tx: coord.piece_released_tx,
+            piece_released_rx,
         }
     }
 
