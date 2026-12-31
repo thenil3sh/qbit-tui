@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::torrent::{
     self, Error,
-    info::{FileMode, NormalisedInfo},
+    info::{FileMode, InfoFile, NormalisedInfo},
 };
 
 /// Linearized list of torrent payload files with sanitized final and staging paths.
@@ -57,6 +57,33 @@ fn append_part_suffix(final_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn build_multi_entries(
+    torrent_root: &Path,
+    files: &[InfoFile],
+) -> torrent::Result<Vec<FileEntry>> {
+    let mut entries = Vec::with_capacity(files.len());
+    let mut offset = 0u64;
+    for f in files {
+        if f.path.is_empty() {
+            return Err(Error::InvalidPath("<empty file path>".to_string()));
+        }
+        let mut final_path = torrent_root.to_path_buf();
+        for segment in &f.path {
+            final_path.push(sanitize_component(segment)?);
+        }
+        entries.push(FileEntry {
+            part_path: append_part_suffix(&final_path),
+            final_path,
+            length: f.length,
+            offset,
+        });
+        offset = offset
+            .checked_add(f.length)
+            .ok_or(Error::InvalidTorrent("file layout offset overflows u64"))?;
+    }
+    Ok(entries)
+}
+
 impl FileLayout {
     /// Builds a [`FileLayout`] under `output_dir`, validating every path component
     /// against path-traversal attacks and separating `.qbit.part` staging paths from
@@ -70,48 +97,20 @@ impl FileLayout {
         info: &NormalisedInfo,
     ) -> torrent::Result<Self> {
         let root_name = sanitize_component(&info.name)?;
-        let mut entries = Vec::new();
-        let mut offset = 0u64;
-
-        match info.file_mode.as_ref() {
+        let entries = match info.file_mode.as_ref() {
             FileMode::Single { length } => {
                 let final_path = output_dir.join(root_name);
-                let part_path = append_part_suffix(&final_path);
-                entries.push(FileEntry {
+                vec![FileEntry {
+                    part_path: append_part_suffix(&final_path),
                     final_path,
-                    part_path,
                     length: *length,
-                    offset,
-                });
+                    offset: 0,
+                }]
             }
             FileMode::Multiple { files } => {
-                let torrent_root = output_dir.join(root_name);
-                for f in files {
-                    if f.path.is_empty() {
-                        return Err(Error::InvalidPath(
-                            "<empty file path>".to_string(),
-                        ));
-                    }
-                    let mut final_path = torrent_root.clone();
-                    for segment in &f.path {
-                        let clean = sanitize_component(segment)?;
-                        final_path.push(clean);
-                    }
-                    let part_path = append_part_suffix(&final_path);
-                    entries.push(FileEntry {
-                        final_path,
-                        part_path,
-                        length: f.length,
-                        offset,
-                    });
-                    offset = offset.checked_add(f.length).ok_or(
-                        Error::InvalidTorrent(
-                            "file layout offset overflows u64",
-                        ),
-                    )?;
-                }
+                build_multi_entries(&output_dir.join(root_name), files)?
             }
-        }
+        };
 
         Ok(Self { files: entries })
     }

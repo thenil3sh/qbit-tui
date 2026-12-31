@@ -130,74 +130,51 @@ impl Committer {
     /// Returns [`Error::InvalidPieceIndex`] if `job.index` is out of bounds or
     /// [`Error::Io`] if seeking/writing fails.
     pub async fn commit(&mut self, job: &Job) -> commit::Result<()> {
-        if job.index >= self.info.num_pieces() {
-            return Err(Error::InvalidPieceIndex(job.index));
-        }
-
-        let piece_start = u64::from(job.index)
-            .checked_mul(u64::from(self.info.piece_length))
-            .ok_or(Error::InvalidPieceIndex(job.index))?;
-        let piece_end = piece_start
-            .checked_add(u64::try_from(job.bytes.len()).unwrap_or(u64::MAX))
-            .ok_or(Error::InvalidPieceIndex(job.index))?;
+        let (piece_start, piece_end) =
+            self.piece_byte_span(job.index, job.bytes.len())?;
 
         for file in self.file_layout.files() {
             let file_start = file.offset;
             let file_end = file_start.saturating_add(file.length);
-
             let write_start = piece_start.max(file_start);
             let write_end = piece_end.min(file_end);
-
             if write_start >= write_end {
                 continue;
             }
 
             let file_offset = write_start - file_start;
-            let piece_offset = write_start - piece_start;
-            let write_length = write_end - write_start;
-
-            let start = usize::try_from(piece_offset)
-                .map_err(|_| Error::InvalidPieceIndex(job.index))?;
-            let len = usize::try_from(write_length)
-                .map_err(|_| Error::InvalidPieceIndex(job.index))?;
-            let end = start
-                .checked_add(len)
-                .ok_or(Error::InvalidPieceIndex(job.index))?;
-            let slice = job
-                .bytes
-                .get(start..end)
-                .ok_or(Error::InvalidPieceIndex(job.index))?;
-
-            let f = if let Some(cached) =
-                self.open_files.get_mut(&file.part_path)
-            {
-                cached
-            } else {
-                let opened = fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&file.part_path)
-                    .await?;
-                self.open_files
-                    .entry(file.part_path.clone())
-                    .or_insert(opened)
-            };
-
-            let write_res = async {
-                f.seek(SeekFrom::Start(file_offset)).await?;
-                f.write_all(slice).await?;
-                f.flush().await
-            }
-            .await;
-
-            if let Err(err) = write_res {
-                self.open_files.remove(&file.part_path);
-                return Err(err.into());
-            }
+            let slice = slice_for_piece_segment(
+                job,
+                write_start - piece_start,
+                write_end - write_start,
+            )?;
+            write_file_segment(
+                &mut self.open_files,
+                &file.part_path,
+                file_offset,
+                slice,
+            )
+            .await?;
         }
 
         Ok(())
+    }
+
+    fn piece_byte_span(
+        &self,
+        index: u32,
+        len: usize,
+    ) -> commit::Result<(u64, u64)> {
+        if index >= self.info.num_pieces() {
+            return Err(Error::InvalidPieceIndex(index));
+        }
+        let start = u64::from(index)
+            .checked_mul(u64::from(self.info.piece_length))
+            .ok_or(Error::InvalidPieceIndex(index))?;
+        let end = start
+            .checked_add(u64::try_from(len).unwrap_or(u64::MAX))
+            .ok_or(Error::InvalidPieceIndex(index))?;
+        Ok((start, end))
     }
 
     /// Marks `index` complete in [`torrent::State`], persists CBOR state, and
@@ -296,39 +273,21 @@ impl Committer {
     }
 
     async fn process_job(&mut self, job: &Job) -> commit::Result<()> {
-        {
-            let state =
-                self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.have_piece(job.index) {
-                debug!(
-                    index = job.index,
-                    "skipping duplicate commit for completed piece"
-                );
-                return Ok(());
-            }
+        let already_complete = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .have_piece(job.index);
+        if already_complete {
+            debug!(
+                index = job.index,
+                "skipping duplicate commit for completed piece"
+            );
+            return Ok(());
         }
 
         debug!(index = job.index, "committing piece");
-        let mut attempts = 4u8;
-        let mut succeeded = false;
-
-        while attempts > 0 {
-            match self.commit(job).await {
-                Ok(()) => {
-                    succeeded = true;
-                    break;
-                }
-                Err(err) => {
-                    attempts -= 1;
-                    warn!(index = job.index, remaining_attempts = attempts, error = %err, "failed to commit piece");
-                    if attempts > 0 {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                }
-            }
-        }
-
-        if succeeded {
+        if self.commit_with_retries(job).await {
             self.update_save_state(job.index).await?;
             let _ = self.broadcast.send(Event::PieceCommit(job.index));
         } else {
@@ -340,4 +299,70 @@ impl Committer {
         }
         Ok(())
     }
+
+    async fn commit_with_retries(&mut self, job: &Job) -> bool {
+        let mut attempts = 4u8;
+        while attempts > 0 {
+            match self.commit(job).await {
+                Ok(()) => return true,
+                Err(err) => {
+                    attempts -= 1;
+                    warn!(index = job.index, remaining_attempts = attempts, error = %err, "failed to commit piece");
+                    if attempts > 0 {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+async fn write_file_segment(
+    open_files: &mut HashMap<PathBuf, fs::File>,
+    part_path: &Path,
+    file_offset: u64,
+    slice: &[u8],
+) -> commit::Result<()> {
+    let f = if let Some(cached) = open_files.get_mut(part_path) {
+        cached
+    } else {
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(part_path)
+            .await?;
+        open_files.entry(part_path.to_path_buf()).or_insert(opened)
+    };
+
+    let write_res = async {
+        f.seek(SeekFrom::Start(file_offset)).await?;
+        f.write_all(slice).await?;
+        f.flush().await
+    }
+    .await;
+
+    if let Err(err) = write_res {
+        open_files.remove(part_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn slice_for_piece_segment(
+    job: &Job,
+    piece_offset: u64,
+    write_length: u64,
+) -> commit::Result<&[u8]> {
+    let start = usize::try_from(piece_offset)
+        .map_err(|_| Error::InvalidPieceIndex(job.index))?;
+    let len = usize::try_from(write_length)
+        .map_err(|_| Error::InvalidPieceIndex(job.index))?;
+    let end = start
+        .checked_add(len)
+        .ok_or(Error::InvalidPieceIndex(job.index))?;
+    job.bytes
+        .get(start..end)
+        .ok_or(Error::InvalidPieceIndex(job.index))
 }

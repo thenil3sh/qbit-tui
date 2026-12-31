@@ -1,10 +1,11 @@
 use sha1::{Digest, Sha1};
-use tokio::fs;
 
 use crate::{
     peer::Bitfield,
     torrent::{
-        self, FileLayout, State, info::NormalisedInfo, storage::read_block,
+        self, FileLayout, State,
+        info::NormalisedInfo,
+        storage::{any_file_exists, read_block},
     },
 };
 
@@ -15,6 +16,27 @@ pub struct VerifySummary {
     pub total_pieces: u32,
     /// Number of pieces whose on-disk SHA-1 digest matched.
     pub verified_pieces: u32,
+}
+
+async fn verify_single_piece(
+    info: &NormalisedInfo,
+    layout: &FileLayout,
+    index: u32,
+) -> bool {
+    let Some(piece_len) = info.piece_len(index) else {
+        return false;
+    };
+    let Some(expected_hash) = info.piece_hash(index) else {
+        return false;
+    };
+    let Ok(bytes) = read_block(info, layout, index, 0, piece_len).await else {
+        return false;
+    };
+
+    let mut hasher = Sha1::new();
+    hasher.update(&bytes);
+    let actual: [u8; 20] = hasher.finalize().into();
+    &actual == expected_hash
 }
 
 /// Checks every piece in `info` against existing files on disk (`final_path` or `part_path`)
@@ -33,17 +55,7 @@ pub async fn verify_pieces_on_disk(
     let mut bitfield = Bitfield::new(bf_len);
     let mut verified_pieces = 0u32;
 
-    // Quick pre-check: if none of the files exist on disk at all, skip hashing.
-    let mut any_exists = false;
-    for f in layout.files() {
-        if fs::try_exists(&f.final_path).await.unwrap_or(false)
-            || fs::try_exists(&f.part_path).await.unwrap_or(false)
-        {
-            any_exists = true;
-            break;
-        }
-    }
-    if !any_exists {
+    if !any_file_exists(layout).await {
         return Ok((
             VerifySummary {
                 total_pieces,
@@ -54,23 +66,9 @@ pub async fn verify_pieces_on_disk(
     }
 
     for index in 0..total_pieces {
-        let Some(piece_len) = info.piece_len(index) else {
-            continue;
-        };
-        let Some(expected_hash) = info.piece_hash(index) else {
-            continue;
-        };
-
-        let Ok(bytes) = read_block(info, layout, index, 0, piece_len).await
-        else {
-            continue;
-        };
-
-        let mut hasher = Sha1::new();
-        hasher.update(&bytes);
-        let actual: [u8; 20] = hasher.finalize().into();
-
-        if &actual == expected_hash && bitfield.update(index).is_ok() {
+        if verify_single_piece(info, layout, index).await
+            && bitfield.update(index).is_ok()
+        {
             verified_pieces += 1;
         }
     }

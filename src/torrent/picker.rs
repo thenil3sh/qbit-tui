@@ -74,18 +74,35 @@ impl PiecePicker {
     ) -> Option<(u32, bool)> {
         let mut rng = rand::rng();
 
-        if state.completed_pieces() == 0 {
-            let random_first = peer_bf
+        if state.completed_pieces() == 0
+            && let Some(idx) = peer_bf
                 .iter_missing_for(state.bitfield())
                 .filter(|&idx| {
                     !state.is_in_flight(idx) && !state.is_pending_commit(idx)
                 })
-                .choose(&mut rng);
-            if let Some(idx) = random_first {
-                return Some((idx, false));
-            }
+                .choose(&mut rng)
+        {
+            return Some((idx, false));
         }
 
+        if let Some(idx) = self.pick_rarest(peer_bf, state, &mut rng) {
+            return Some((idx, false));
+        }
+
+        // Endgame: only pieces still in flight (not already verified/pending commit).
+        peer_bf
+            .iter_missing_for(state.bitfield())
+            .filter(|&idx| !state.is_pending_commit(idx))
+            .choose(&mut rng)
+            .map(|idx| (idx, true))
+    }
+
+    fn pick_rarest(
+        &self,
+        peer_bf: &Bitfield,
+        state: &State,
+        rng: &mut impl rand::Rng,
+    ) -> Option<u32> {
         let mut min_avail = u32::MAX;
         let mut rarest_candidates: Vec<u32> = Vec::new();
 
@@ -103,16 +120,7 @@ impl PiecePicker {
             }
         }
 
-        if let Some(&chosen) = rarest_candidates.iter().choose(&mut rng) {
-            return Some((chosen, false));
-        }
-
-        // Endgame: only pieces still in flight (not already verified/pending commit).
-        let endgame_candidate = peer_bf
-            .iter_missing_for(state.bitfield())
-            .filter(|&idx| !state.is_pending_commit(idx))
-            .choose(&mut rng);
-        endgame_candidate.map(|idx| (idx, true))
+        rarest_candidates.into_iter().choose(rng)
     }
 }
 

@@ -62,29 +62,7 @@ impl NormalisedInfo {
             ));
         }
 
-        let total_length: u64 = match info.file_mode.as_ref() {
-            FileMode::Single { length } => *length,
-            FileMode::Multiple { files } => {
-                if files.is_empty() {
-                    return Err(Error::InvalidTorrent(
-                        "multi-file torrent has no files",
-                    ));
-                }
-                files
-                    .iter()
-                    .try_fold(0u64, |acc, f| acc.checked_add(f.length))
-                    .ok_or(Error::InvalidTorrent(
-                        "total torrent length overflows u64",
-                    ))?
-            }
-        };
-
-        if total_length == 0 {
-            return Err(Error::InvalidTorrent(
-                "torrent total length must be non-zero",
-            ));
-        }
-
+        let total_length = checked_total_length(info.file_mode.as_ref())?;
         let expected_pieces =
             total_length.div_ceil(u64::from(info.piece_length));
         let actual_pieces = u64::try_from(info.pieces.len() / 20)
@@ -126,6 +104,31 @@ impl NormalisedInfo {
         let slice = self.pieces.get(start..end)?;
         slice.try_into().ok()
     }
+}
+
+fn checked_total_length(file_mode: &FileMode) -> torrent::Result<u64> {
+    let total_length = match file_mode {
+        FileMode::Single { length } => *length,
+        FileMode::Multiple { files } => {
+            if files.is_empty() {
+                return Err(Error::InvalidTorrent(
+                    "multi-file torrent has no files",
+                ));
+            }
+            files
+                .iter()
+                .try_fold(0u64, |acc, f| acc.checked_add(f.length))
+                .ok_or(Error::InvalidTorrent(
+                    "total torrent length overflows u64",
+                ))?
+        }
+    };
+    if total_length == 0 {
+        return Err(Error::InvalidTorrent(
+            "torrent total length must be non-zero",
+        ));
+    }
+    Ok(total_length)
 }
 
 impl TryFrom<&Metadata> for NormalisedInfo {
