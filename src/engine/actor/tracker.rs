@@ -11,7 +11,7 @@ use crate::{
     tracker::{self, AnnounceParams, Response, TrackerEvent},
 };
 
-const STOPPED_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(3);
+const EVENT_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) type TrackerOutcome = tracker::Result<Response>;
 
@@ -100,13 +100,13 @@ impl TorrentActor {
         }
     }
 
-    pub(super) async fn announce_stopped_bounded(&self) {
+    pub(super) async fn announce_event_bounded(&self, event: TrackerEvent) {
         if self.metadata.tracker_urls().is_empty() {
             return;
         }
-        let params = self.build_announce_params(Some(TrackerEvent::Stopped));
+        let params = self.build_announce_params(Some(event));
         let _ = timeout(
-            STOPPED_ANNOUNCE_TIMEOUT,
+            EVENT_ANNOUNCE_TIMEOUT,
             tracker::announce(&self.metadata, &params),
         )
         .await;

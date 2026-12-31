@@ -119,3 +119,60 @@ async fn commit_multi_file_piece_spanning_boundary_without_collision() {
     })
     .await;
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn committer_run_exits_when_all_handles_and_senders_drop() {
+    let state_dir = TempDir::new().unwrap();
+    let old_state = std::env::var_os("XDG_STATE_HOME");
+    unsafe {
+        std::env::set_var("XDG_STATE_HOME", state_dir.path());
+    }
+
+    let metadata = Metadata::fake();
+    let info = NormalisedInfo::try_from(&metadata).unwrap().atomic();
+    let state = State::try_from(info.as_ref()).unwrap();
+
+    with_temp_committer(info, state, |committer, layout| async move {
+        let (mut c2, handle) = Committer::new(
+            Arc::new(Mutex::new(State::try_from(&Metadata::fake()).unwrap())),
+            Metadata::fake().info_hash,
+            NormalisedInfo::try_from(&Metadata::fake())
+                .unwrap()
+                .atomic(),
+            layout.clone(),
+        );
+        drop(committer);
+
+        let runner = tokio::spawn(async move { c2.run().await });
+        let data = vec![0xEF; 16 * 1024];
+        handle
+            .sender()
+            .send(CommitJob {
+                index: 0,
+                bytes: data.clone().into(),
+            })
+            .await
+            .unwrap();
+        drop(handle);
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), runner)
+            .await
+            .expect("committer.run() did not exit on handle drop")
+            .unwrap()
+            .unwrap();
+
+        let finalized = tokio::fs::read(&layout.files()[0].final_path)
+            .await
+            .unwrap();
+        assert_eq!(finalized, data);
+    })
+    .await;
+
+    unsafe {
+        match old_state {
+            Some(v) => std::env::set_var("XDG_STATE_HOME", v),
+            None => std::env::remove_var("XDG_STATE_HOME"),
+        }
+    }
+}

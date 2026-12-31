@@ -273,7 +273,10 @@ impl TorrentActor {
     async fn handle_command(&mut self, cmd: Option<ActorCommand>) -> bool {
         match cmd {
             Some(ActorCommand::Pause) => {
-                if self.status != TorrentStatus::Paused {
+                if !matches!(
+                    self.status,
+                    TorrentStatus::Paused | TorrentStatus::Completed
+                ) {
                     if self.status == TorrentStatus::Checking {
                         self.recheck_tasks.abort_all();
                         while self.recheck_tasks.join_next().await.is_some() {}
@@ -359,39 +362,44 @@ impl TorrentActor {
         match commit_ev {
             Ok(CommitEvent::PieceCommit(idx)) => {
                 self.choker.broadcast_cancel(idx);
-                let complete = {
-                    let guard = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    guard.is_complete()
-                };
-                self.snapshot_dirty = true;
-                if complete && !self.announced_completed {
-                    self.announced_completed = true;
-                    info!(
-                        info_hash = %self.info.info_hash,
-                        name = %self.info.name,
-                        "download completed"
-                    );
-                    self.spawn_announce(Some(TrackerEvent::Completed));
-                    if self.config.no_seed {
-                        self.stop_swarm(true).await;
-                        self.status = TorrentStatus::Completed;
-                    } else {
-                        self.status = TorrentStatus::Seeding;
-                    }
-                }
-                self.publish_snapshot();
+                self.check_download_completed().await;
             }
             Ok(CommitEvent::FailedCommit) => {
                 warn!(info_hash = %self.info.info_hash, "piece commit failed");
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                self.check_download_completed().await;
+            }
             Err(broadcast::error::RecvError::Closed) => {
                 self.commit_rx = None;
             }
         }
+    }
+
+    async fn check_download_completed(&mut self) {
+        let complete = {
+            let guard =
+                self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.is_complete()
+        };
+        self.snapshot_dirty = true;
+        if complete && !self.announced_completed {
+            self.announced_completed = true;
+            info!(
+                info_hash = %self.info.info_hash,
+                name = %self.info.name,
+                "download completed"
+            );
+            if self.config.no_seed {
+                self.announce_event_bounded(TrackerEvent::Completed).await;
+                self.stop_swarm(true).await;
+                self.status = TorrentStatus::Completed;
+            } else {
+                self.spawn_announce(Some(TrackerEvent::Completed));
+                self.status = TorrentStatus::Seeding;
+            }
+        }
+        self.publish_snapshot();
     }
 
     async fn on_fast_tick(&mut self) {
@@ -530,5 +538,207 @@ mod tests {
         dialing.remove(&addr2);
         assert!(active.is_empty());
         assert!(dialing.is_empty());
+    }
+
+    fn make_test_actor(
+        out_dir: &std::path::Path,
+        max_peers: usize,
+        no_seed: bool,
+    ) -> (
+        TorrentActor,
+        mpsc::Sender<ActorCommand>,
+        watch::Receiver<TorrentSnapshot>,
+    ) {
+        let info = Info {
+            name: "actor_test.bin".to_string(),
+            piece_length: 16_384,
+            pieces: ByteBuf::from(vec![0u8; 40]),
+            file_mode: FileMode::Single { length: 32_768 },
+        };
+        let norm = NormalisedInfo::try_new(&info, InfoHash::from([0x78; 20]))
+            .unwrap()
+            .atomic();
+        let layout = FileLayout::build(out_dir, &norm).unwrap().atomic();
+        let state = State::try_from(norm.as_ref()).unwrap();
+        let metadata = Arc::new(Metadata::fake());
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let files_snapshot: Arc<[FileSnapshot]> = layout
+            .files()
+            .iter()
+            .map(|f| FileSnapshot {
+                path: f.final_path.clone(),
+                length: f.length,
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let snap = TorrentActor::build_snapshot_from(
+            &norm,
+            files_snapshot.clone(),
+            &state,
+            &TorrentStatus::Downloading,
+            &[],
+            0,
+            0,
+        );
+        let (snapshot_tx, snapshot_rx) = watch::channel(snap);
+        let now = Instant::now();
+        let actor = TorrentActor {
+            metadata,
+            info: norm,
+            layout,
+            state: Arc::new(Mutex::new(state)),
+            picker: Arc::new(Mutex::new(PiecePicker::new(2))),
+            config: EngineConfig {
+                output_dir: out_dir.to_path_buf(),
+                listen_port: 0,
+                max_peers,
+                max_unchoked: 2,
+                seed_ratio: None,
+                no_seed,
+                recheck_on_start: false,
+            },
+            peer_id: PeerId::generate(),
+            listen_port: 0,
+            loaded_from_disk: false,
+            cmd_rx,
+            snapshot_tx,
+            files_snapshot,
+            status: TorrentStatus::Downloading,
+            choker: ChokeCoordinator::new(2),
+            active_addrs: HashSet::new(),
+            dialing_addrs: HashSet::new(),
+            candidate_peers: VecDeque::new(),
+            cooldowns: HashMap::new(),
+            committer_client: None,
+            committer_shutdown_tx: None,
+            committer_handle: None,
+            commit_rx: None,
+            session_tasks: JoinSet::new(),
+            session_registry: HashMap::new(),
+            dial_tasks: JoinSet::new(),
+            tracker_tasks: JoinSet::new(),
+            recheck_tasks: JoinSet::new(),
+            post_recheck: PostRecheck::Pause,
+            total_downloaded_lifetime: 0,
+            total_uploaded_lifetime: 0,
+            announced_completed: false,
+            next_announce_at: now,
+            announce_interval: Duration::from_secs(300),
+            last_rate_sample: now,
+            snapshot_dirty: false,
+        };
+        (actor, cmd_tx, snapshot_rx)
+    }
+
+    #[tokio::test]
+    async fn replenish_peers_defers_cooldown_peer_and_dials_after_expiry() {
+        let out_dir = TempDir::new().unwrap();
+        let (mut actor, _tx, _rx) = make_test_actor(out_dir.path(), 2, true);
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = Peer::new(Ipv4Addr::LOCALHOST, port);
+        let addr = peer.socket_addr();
+
+        actor.candidate_peers.push_back(peer);
+        actor
+            .cooldowns
+            .insert(addr, Instant::now() + Duration::from_secs(30));
+
+        // While in cooldown, peer stays queued and is not dialed.
+        actor.replenish_peers();
+        assert_eq!(actor.candidate_peers.len(), 1);
+        assert!(actor.dialing_addrs.is_empty());
+
+        // Once cooldown expires, replenish_peers dials it.
+        actor.cooldowns.insert(
+            addr,
+            Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+        );
+        actor.replenish_peers();
+        assert!(actor.candidate_peers.is_empty());
+        assert!(actor.dialing_addrs.contains(&addr));
+
+        actor.dial_tasks.abort_all();
+        while actor.dial_tasks.join_next().await.is_some() {}
+    }
+
+    #[test]
+    fn can_accept_inbound_rejects_full_capacity_and_duplicate_or_self_peer_id()
+    {
+        let out_dir = TempDir::new().unwrap();
+        let (mut actor, _tx, _rx) = make_test_actor(out_dir.path(), 1, true);
+        let own_id = actor.peer_id;
+        let other_id = PeerId::generate();
+        let third_id = PeerId::generate();
+        let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41001);
+        let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41002);
+
+        // Self peer_id rejected.
+        assert!(!actor.can_accept_inbound(addr1, Some(own_id)));
+
+        // Non-active status rejected.
+        actor.status = TorrentStatus::Paused;
+        assert!(!actor.can_accept_inbound(addr1, Some(other_id)));
+        actor.status = TorrentStatus::Downloading;
+
+        // Register one peer (reaches max_peers=1) and verify both duplicate peer_id & full capacity reject.
+        let (_sid, _m, _rx) = actor.choker.register(addr1, Some(other_id));
+        actor.active_addrs.insert(addr1);
+        assert!(!actor.can_accept_inbound(addr2, Some(other_id)));
+        assert!(!actor.can_accept_inbound(addr2, Some(third_id)));
+
+        // Free capacity; duplicate peer_id still rejected while fresh peer_id accepted.
+        actor.config.max_peers = 2;
+        assert!(!actor.can_accept_inbound(addr2, Some(other_id)));
+        assert!(actor.can_accept_inbound(addr2, Some(third_id)));
+    }
+
+    #[tokio::test]
+    async fn recheck_interrupted_by_pause_aborts_cleanly() {
+        let out_dir = TempDir::new().unwrap();
+        let (mut actor, _tx, _rx) = make_test_actor(out_dir.path(), 2, true);
+        // Add a dummy state reservation to verify Pause stops cleanly without corrupting state.
+        actor.state.lock().unwrap().add_in_flight(0);
+        actor.start_recheck(PostRecheck::Resume);
+        assert_eq!(actor.status, TorrentStatus::Checking);
+
+        let keep_running =
+            actor.handle_command(Some(ActorCommand::Pause)).await;
+        assert!(keep_running);
+        assert_eq!(actor.status, TorrentStatus::Paused);
+        assert!(actor.recheck_tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn handle_commit_event_lagged_completes_and_stop_clears_pending() {
+        let out_dir = TempDir::new().unwrap();
+        let (mut actor, _tx, rx) = make_test_actor(out_dir.path(), 2, true);
+        {
+            let mut st = actor.state.lock().unwrap();
+            st.add_in_flight(0);
+            st.mark_pending_commit(1);
+        }
+
+        // Simulate stop_swarm clearing orphaned pending_commit & in_flight.
+        actor.stop_swarm(false).await;
+        {
+            let st = actor.state.lock().unwrap();
+            assert!(!st.is_in_flight(0));
+            assert!(!st.is_pending_commit(1));
+            drop(st);
+        }
+
+        // Simulate all pieces completed and TorrentActor receiving RecvError::Lagged.
+        {
+            let mut st = actor.state.lock().unwrap();
+            st.mark_piece_complete(0).unwrap();
+            st.mark_piece_complete(1).unwrap();
+        }
+        actor
+            .handle_commit_event(Err(broadcast::error::RecvError::Lagged(3)))
+            .await;
+        assert_eq!(rx.borrow().status, TorrentStatus::Completed);
+        assert!(actor.announced_completed);
     }
 }

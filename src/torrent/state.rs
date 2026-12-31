@@ -203,6 +203,10 @@ impl State {
         self.pending_commit.remove(&piece);
     }
 
+    pub(crate) fn clear_pending_commits(&mut self) {
+        self.pending_commit.clear();
+    }
+
     /// Returns `true` if `piece` is verified and queued for disk commit.
     #[must_use]
     pub fn is_pending_commit(&self, piece: u32) -> bool {

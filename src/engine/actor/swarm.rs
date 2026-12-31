@@ -66,6 +66,8 @@ impl TorrentActor {
     }
 
     pub(super) async fn stop_swarm(&mut self, send_stopped: bool) {
+        let was_active = self.committer_handle.is_some();
+
         self.tracker_tasks.abort_all();
         while self.tracker_tasks.join_next().await.is_some() {}
 
@@ -90,11 +92,6 @@ impl TorrentActor {
         self.active_addrs.clear();
 
         {
-            let mut state =
-                self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.clear_in_flight();
-        }
-        {
             let mut picker =
                 self.picker.lock().unwrap_or_else(PoisonError::into_inner);
             *picker = PiecePicker::new(self.info.num_pieces());
@@ -110,33 +107,39 @@ impl TorrentActor {
         }
 
         let state_bytes = {
-            let state =
+            let mut state =
                 self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.to_bytes()
+            state.clear_in_flight();
+            state.clear_pending_commits();
+            let res = was_active.then(|| state.to_bytes());
+            drop(state);
+            res
         };
-        match state_bytes {
-            Ok(bytes) => {
-                if let Err(err) =
-                    State::save_bytes(&self.info.info_hash, &bytes).await
-                {
+        if let Some(bytes_res) = state_bytes {
+            match bytes_res {
+                Ok(bytes) => {
+                    if let Err(err) =
+                        State::save_bytes(&self.info.info_hash, &bytes).await
+                    {
+                        warn!(
+                            info_hash = %self.info.info_hash,
+                            error = %err,
+                            "failed saving state on stop"
+                        );
+                    }
+                }
+                Err(err) => {
                     warn!(
                         info_hash = %self.info.info_hash,
                         error = %err,
-                        "failed saving state on stop"
+                        "failed serializing state on stop"
                     );
                 }
             }
-            Err(err) => {
-                warn!(
-                    info_hash = %self.info.info_hash,
-                    error = %err,
-                    "failed serializing state on stop"
-                );
-            }
         }
 
-        if send_stopped {
-            self.announce_stopped_bounded().await;
+        if was_active && send_stopped {
+            self.announce_event_bounded(TrackerEvent::Stopped).await;
         }
     }
 

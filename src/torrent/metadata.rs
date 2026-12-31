@@ -169,7 +169,11 @@ impl Metadata {
                     announce_list = decode_announce_list(val)?;
                 }
                 b"created by" => {
-                    created_by = Some(decode_utf8_string(&val, "created by")?);
+                    let Object::Bytes(raw) = val else {
+                        return Err(Error::InvalidTorrent("created by"));
+                    };
+                    created_by =
+                        Some(String::from_utf8_lossy(raw).into_owned());
                 }
                 b"creation date" => {
                     let Object::Integer(raw) = val else {
@@ -435,5 +439,16 @@ mod tests {
             meta.info_hash.to_hex_lower(),
             "7f23b66ebc763f6d931e999583adfd22a7d796fa"
         );
+    }
+
+    #[test]
+    fn parses_non_utf8_created_by_lossily() {
+        let mut raw = b"d10:created by6:test".to_vec();
+        raw.extend_from_slice(&[0xff, 0xfe]);
+        raw.extend_from_slice(
+            b"4:infod6:lengthi16384e4:name8:test.bin12:piece lengthi16384e6:pieces20:12345678901234567890ee",
+        );
+        let meta = Metadata::from_bytes(&raw).unwrap();
+        assert!(meta.created_by.as_deref().unwrap().starts_with("test"));
     }
 }

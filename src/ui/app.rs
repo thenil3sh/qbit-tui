@@ -231,7 +231,10 @@ impl App {
                 modal.input.pop();
                 modal.error = None;
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c)
+                if key.modifiers.is_empty()
+                    || key.modifiers == KeyModifiers::SHIFT =>
+            {
                 modal.input.push(c);
                 modal.error = None;
             }
@@ -362,6 +365,19 @@ mod tests {
             KeyModifiers::CONTROL,
         ));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn add_modal_ignores_ctrl_and_alt_modified_chars() {
+        let mut app = App::default();
+        app.handle_key(&press(KeyCode::Char('a')));
+        app.handle_key(&KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+        app.handle_key(&KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        ));
+        app.handle_key(&KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert_eq!(app.add_modal.as_ref().unwrap().input, "A");
     }
 
     #[test]

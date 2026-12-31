@@ -573,31 +573,46 @@ mod tests {
         .expect("seeder did not enter Seeding state");
 
         // Local HTTP tracker serving compact peer pointing to seeder_engine's listener
+        let tracker_events =
+            Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let tracker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tracker_port = tracker_listener.local_addr().unwrap().port();
-        let tracker_task = tokio::spawn(async move {
-            let mut compact = Vec::with_capacity(6);
-            compact.extend_from_slice(&[127, 0, 0, 1]);
-            compact.extend_from_slice(&seeder_port.to_be_bytes());
-            let mut body = b"d8:intervali60e5:peers6:".to_vec();
-            body.extend_from_slice(&compact);
-            body.push(b'e');
+        let tracker_task = tokio::spawn({
+            let tracker_events = tracker_events.clone();
+            async move {
+                let mut compact = Vec::with_capacity(6);
+                compact.extend_from_slice(&[127, 0, 0, 1]);
+                compact.extend_from_slice(&seeder_port.to_be_bytes());
+                let mut body = b"d8:intervali60e5:peers6:".to_vec();
+                body.extend_from_slice(&compact);
+                body.push(b'e');
 
-            loop {
-                let Ok((mut sock, _)) = tracker_listener.accept().await else {
-                    break;
-                };
-                let body_clone = body.clone();
-                tokio::spawn(async move {
-                    let mut req_buf = [0u8; 2048];
-                    let _ = sock.read(&mut req_buf).await;
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body_clone.len()
-                    );
-                    let _ = sock.write_all(header.as_bytes()).await;
-                    let _ = sock.write_all(&body_clone).await;
-                });
+                loop {
+                    let Ok((mut sock, _)) = tracker_listener.accept().await
+                    else {
+                        break;
+                    };
+                    let body_clone = body.clone();
+                    let events_clone = tracker_events.clone();
+                    tokio::spawn(async move {
+                        let mut req_buf = [0u8; 2048];
+                        let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                        let req =
+                            String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                        if let Some(first_line) = req.lines().next() {
+                            events_clone
+                                .lock()
+                                .unwrap()
+                                .push(first_line.to_string());
+                        }
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body_clone.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(&body_clone).await;
+                    });
+                }
             }
         });
 
@@ -656,6 +671,20 @@ mod tests {
         leecher_engine.shutdown().await;
         seeder_engine.shutdown().await;
         tracker_task.abort();
+
+        let recorded = tracker_events.lock().unwrap().clone();
+        assert!(
+            recorded.iter().any(|l| l.contains("event=started")),
+            "expected started announce in {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|l| l.contains("event=completed")),
+            "expected completed announce in {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|l| l.contains("event=stopped")),
+            "expected stopped announce in {recorded:?}"
+        );
 
         unsafe {
             match old_state {
