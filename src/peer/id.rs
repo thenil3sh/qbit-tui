@@ -1,22 +1,16 @@
-use std::{ops::Deref, sync::LazyLock};
-use rand::{
-    rng,
-    RngCore,
-};
+use std::{fmt, ops::Deref, sync::LazyLock};
+
+use rand::{RngCore, rng};
 use serde::Deserialize;
 
-/// # peer::ID
-/// Initialized once per session
-pub static PEER_ID : LazyLock<Id> = LazyLock::new(|| {
-    Id::new()
-});
+/// Process-wide `BitTorrent` peer ID (`-OREKOO-` + 12 random bytes).
+pub static PEER_ID: LazyLock<Id> = LazyLock::new(Id::new);
 
-#[derive(Deserialize, Copy, Clone, Debug)]
-#[cfg_attr(test, derive(PartialEq))]
-pub struct Id([u8;20]);
+#[derive(Deserialize, Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Id([u8; 20]);
 
 impl Id {
-    /// Idiomatic, peer::Id::new(), lol
+    /// Generates a new peer ID prefixed with `-OREKOO-`.
     fn new() -> Self {
         let mut byte_array: [u8; 20] = [0; 20];
 
@@ -25,11 +19,49 @@ impl Id {
 
         Self(byte_array)
     }
-    
 
-    /// Since url accepts percentage encoding only, converting each and every character to this encode won't hurt, alternative to this, form::url_encoded exists.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 20] {
+        &self.0
+    }
+
+    /// Percent-encodes all 20 bytes for tracker query strings.
+    #[must_use]
     pub fn url_encoded(&self) -> String {
-        self.0.iter().map(|x| format!("%{x:02X}")).collect()
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(60);
+        for x in &self.0 {
+            let _ = write!(out, "%{x:02X}");
+        }
+        out
+    }
+
+    /// Formats a compact human-readable label (ASCII prefix if printable, else hex).
+    #[must_use]
+    pub fn display_prefix(&self) -> String {
+        let prefix = &self.0[..8];
+        if prefix.iter().all(u8::is_ascii_graphic) {
+            String::from_utf8_lossy(prefix).into_owned()
+        } else {
+            use std::fmt::Write as _;
+            let mut out = String::with_capacity(16);
+            for b in prefix {
+                let _ = write!(out, "{b:02x}");
+            }
+            out
+        }
+    }
+}
+
+impl From<[u8; 20]> for Id {
+    fn from(value: [u8; 20]) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for Id {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.display_prefix())
     }
 }
 
