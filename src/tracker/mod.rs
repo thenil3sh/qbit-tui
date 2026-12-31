@@ -99,15 +99,8 @@ pub fn build_http_url(base_url: &str, params: &AnnounceParams) -> String {
     url
 }
 
-/// Builds a default announce URL for `torrent` (used by CLI diagnostics).
-#[must_use]
-pub fn get_url(torrent: &Torrent) -> String {
-    let base = torrent
-        .tracker_urls()
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    let params = AnnounceParams {
+fn default_announce_params(torrent: &Torrent) -> AnnounceParams {
+    AnnounceParams {
         info_hash: torrent.info_hash,
         peer_id: *peer::ID,
         port: 6881,
@@ -116,8 +109,18 @@ pub fn get_url(torrent: &Torrent) -> String {
         left: torrent.info.total_length(),
         event: Some(TrackerEvent::Started),
         numwant: 50,
-    };
-    build_http_url(base, &params)
+    }
+}
+
+/// Builds a default announce URL for `torrent` (used by CLI diagnostics).
+#[must_use]
+pub fn get_url(torrent: &Torrent) -> String {
+    let base = torrent
+        .tracker_urls()
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    build_http_url(base, &default_announce_params(torrent))
 }
 
 /// Announces to a single tracker URL (`http://`, `https://`, or `udp://`).
@@ -158,6 +161,15 @@ pub async fn announce(
     torrent: &Torrent,
     params: &AnnounceParams,
 ) -> Result<Response> {
+    announce_with_raw(torrent, params)
+        .await
+        .map(|(resp, _)| resp)
+}
+
+async fn announce_with_raw(
+    torrent: &Torrent,
+    params: &AnnounceParams,
+) -> Result<(Response, Option<Bytes>)> {
     let urls = torrent.tracker_urls();
     if urls.is_empty() {
         return Err(Error::MissingTracker);
@@ -165,8 +177,8 @@ pub async fn announce(
 
     let mut last_err = Error::MissingTracker;
     for url in urls {
-        match announce_url(url, params).await {
-            Ok(resp) => return Ok(resp),
+        match announce_url_raw(url, params).await {
+            Ok(ok) => return Ok(ok),
             Err(err) => {
                 warn!(tracker = url, error = %err, "tracker announce failed; trying next");
                 last_err = err;
@@ -186,53 +198,49 @@ pub async fn load_cache_or_fetch_tracker(
 ) -> Result<Response> {
     let cache =
         Cache::new(CacheType::TrackerResponse, torrent.info_hash).await?;
-    if !cache.is_empty().await
-        && let Ok(bytes) = cache.read().await
+    if let Some(response) =
+        try_read_cached_response(&cache, torrent.info_hash).await
     {
-        match Response::try_from(bytes.as_ref()) {
-            Ok(response) if cache.is_fresher_than(response.interval).await => {
-                debug!(info_hash = %torrent.info_hash, "using fresh cached tracker response");
-                return Ok(response);
-            }
-            Ok(_) => {
-                debug!(info_hash = %torrent.info_hash, "cached tracker response expired");
-            }
-            Err(err) => {
-                warn!(info_hash = %torrent.info_hash, error = %err, "corrupted tracker cache; clearing");
-                let _ = cache.clear().await;
-            }
+        return Ok(response);
+    }
+    fetch_and_cache_response(torrent, &cache).await
+}
+
+async fn try_read_cached_response(
+    cache: &Cache,
+    info_hash: InfoHash,
+) -> Option<Response> {
+    if cache.is_empty().await {
+        return None;
+    }
+    let bytes = cache.read().await.ok()?;
+    match Response::try_from(bytes.as_ref()) {
+        Ok(response) if cache.is_fresher_than(response.interval).await => {
+            debug!(%info_hash, "using fresh cached tracker response");
+            Some(response)
+        }
+        Ok(_) => {
+            debug!(%info_hash, "cached tracker response expired");
+            None
+        }
+        Err(err) => {
+            warn!(%info_hash, error = %err, "corrupted tracker cache; clearing");
+            let _ = cache.clear().await;
+            None
         }
     }
+}
 
-    let urls = torrent.tracker_urls();
-    if urls.is_empty() {
-        return Err(Error::MissingTracker);
+async fn fetch_and_cache_response(
+    torrent: &Torrent,
+    cache: &Cache,
+) -> Result<Response> {
+    let params = default_announce_params(torrent);
+    let (resp, raw_bytes) = announce_with_raw(torrent, &params).await?;
+    if let Some(bytes) = raw_bytes {
+        let _ = cache.update(&bytes).await;
     }
-
-    let params = AnnounceParams {
-        info_hash: torrent.info_hash,
-        peer_id: *peer::ID,
-        port: 6881,
-        uploaded: 0,
-        downloaded: 0,
-        left: torrent.info.total_length(),
-        event: Some(TrackerEvent::Started),
-        numwant: 50,
-    };
-
-    let mut last_err = Error::MissingTracker;
-    for url in urls {
-        match announce_url_raw(url, &params).await {
-            Ok((resp, raw_bytes)) => {
-                if let Some(bytes) = raw_bytes {
-                    let _ = cache.update(&bytes).await;
-                }
-                return Ok(resp);
-            }
-            Err(err) => last_err = err,
-        }
-    }
-    Err(last_err)
+    Ok(resp)
 }
 
 /// Fetches raw tracker response bytes over HTTP/HTTPS, validating success status.

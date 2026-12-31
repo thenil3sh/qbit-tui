@@ -91,52 +91,18 @@ async fn connect_phase(
     max_retries: u32,
 ) -> Result<u64> {
     let tx_id = rand::rng().next_u32();
-    let mut req = Vec::with_capacity(16);
-    req.extend_from_slice(&PROTOCOL_ID.to_be_bytes());
-    req.extend_from_slice(&ACTION_CONNECT.to_be_bytes());
-    req.extend_from_slice(&tx_id.to_be_bytes());
-
+    let req = encode_connect_request(tx_id);
     let mut resp = [0u8; 1024];
-    for attempt in 0..=max_retries {
-        socket.send(&req).await?;
-        let shift = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
-        let wait = base_timeout.saturating_mul(shift);
-        match timeout(wait, socket.recv(&mut resp)).await {
-            Ok(Ok(len)) => {
-                let packet = resp.get(..len).unwrap_or_default();
-                if packet.len() < 8 {
-                    return Err(Error::UdpProtocol(
-                        "short UDP connect response",
-                    ));
-                }
-                let action = read_u32_be(packet, 0)?;
-                let resp_tx = read_u32_be(packet, 4)?;
-                if resp_tx != tx_id {
-                    return Err(Error::UdpProtocol(
-                        "unexpected transaction id in UDP connect",
-                    ));
-                }
-                if action == ACTION_ERROR {
-                    let msg = String::from_utf8_lossy(
-                        packet.get(8..).unwrap_or_default(),
-                    )
-                    .into_owned();
-                    return Err(Error::FailureReason(msg));
-                }
-                if action != ACTION_CONNECT || packet.len() < 16 {
-                    return Err(Error::UdpProtocol(
-                        "unexpected action or short UDP connect response",
-                    ));
-                }
-                return read_u64_be(packet, 8);
-            }
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) if attempt < max_retries => {}
-            Err(_) => return Err(Error::Timeout),
-        }
-    }
 
-    Err(Error::Timeout)
+    let len = send_and_recv_with_backoff(
+        socket,
+        &req,
+        &mut resp,
+        base_timeout,
+        max_retries,
+    )
+    .await?;
+    parse_connect_response(resp.get(..len).unwrap_or_default(), tx_id)
 }
 
 async fn announce_phase(
@@ -147,6 +113,54 @@ async fn announce_phase(
     max_retries: u32,
 ) -> Result<Response> {
     let tx_id = rand::rng().next_u32();
+    let req = encode_announce_request(connection_id, tx_id, params);
+    let mut resp = [0u8; 4096];
+
+    let len = send_and_recv_with_backoff(
+        socket,
+        &req,
+        &mut resp,
+        base_timeout,
+        max_retries,
+    )
+    .await?;
+    parse_announce_response(resp.get(..len).unwrap_or_default(), tx_id)
+}
+
+async fn send_and_recv_with_backoff(
+    socket: &UdpSocket,
+    req: &[u8],
+    resp: &mut [u8],
+    base_timeout: Duration,
+    max_retries: u32,
+) -> Result<usize> {
+    for attempt in 0..=max_retries {
+        socket.send(req).await?;
+        let shift = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
+        let wait = base_timeout.saturating_mul(shift);
+        match timeout(wait, socket.recv(resp)).await {
+            Ok(Ok(len)) => return Ok(len),
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) if attempt < max_retries => {}
+            Err(_) => return Err(Error::Timeout),
+        }
+    }
+    Err(Error::Timeout)
+}
+
+fn encode_connect_request(tx_id: u32) -> Vec<u8> {
+    let mut req = Vec::with_capacity(16);
+    req.extend_from_slice(&PROTOCOL_ID.to_be_bytes());
+    req.extend_from_slice(&ACTION_CONNECT.to_be_bytes());
+    req.extend_from_slice(&tx_id.to_be_bytes());
+    req
+}
+
+fn encode_announce_request(
+    connection_id: u64,
+    tx_id: u32,
+    params: &AnnounceParams,
+) -> Vec<u8> {
     let key = rand::rng().next_u32();
     let event_code: u32 = match params.event {
         None => 0,
@@ -170,76 +184,77 @@ async fn announce_phase(
     req.extend_from_slice(&key.to_be_bytes());
     req.extend_from_slice(&num_want.to_be_bytes());
     req.extend_from_slice(&params.port.to_be_bytes());
+    req
+}
 
-    let mut resp = [0u8; 4096];
-    for attempt in 0..=max_retries {
-        socket.send(&req).await?;
-        let shift = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
-        let wait = base_timeout.saturating_mul(shift);
-        match timeout(wait, socket.recv(&mut resp)).await {
-            Ok(Ok(len)) => {
-                let packet = resp.get(..len).unwrap_or_default();
-                if packet.len() < 8 {
-                    return Err(Error::UdpProtocol(
-                        "short UDP announce response",
-                    ));
-                }
-                let action = read_u32_be(packet, 0)?;
-                let resp_tx = read_u32_be(packet, 4)?;
-                if resp_tx != tx_id {
-                    return Err(Error::UdpProtocol(
-                        "transaction id mismatch in UDP announce",
-                    ));
-                }
-                if action == ACTION_ERROR {
-                    let msg = String::from_utf8_lossy(
-                        packet.get(8..).unwrap_or_default(),
-                    )
-                    .into_owned();
-                    return Err(Error::FailureReason(msg));
-                }
-                if action != ACTION_ANNOUNCE || packet.len() < 20 {
-                    return Err(Error::UdpProtocol(
-                        "invalid UDP announce response header",
-                    ));
-                }
+fn parse_udp_header(packet: &[u8], expected_tx: u32) -> Result<u32> {
+    if packet.len() < 8 {
+        return Err(Error::UdpProtocol("short UDP tracker response"));
+    }
+    let action = read_u32_be(packet, 0)?;
+    let resp_tx = read_u32_be(packet, 4)?;
+    if resp_tx != expected_tx {
+        return Err(Error::UdpProtocol(
+            "transaction id mismatch in UDP response",
+        ));
+    }
+    if action == ACTION_ERROR {
+        let msg = String::from_utf8_lossy(packet.get(8..).unwrap_or_default())
+            .into_owned();
+        return Err(Error::FailureReason(msg));
+    }
+    Ok(action)
+}
 
-                let interval = read_u32_be(packet, 8)?;
-                let leechers = read_u32_be(packet, 12)?;
-                let seeders = read_u32_be(packet, 16)?;
+fn parse_connect_response(packet: &[u8], expected_tx: u32) -> Result<u64> {
+    let action = parse_udp_header(packet, expected_tx)?;
+    if action != ACTION_CONNECT || packet.len() < 16 {
+        return Err(Error::UdpProtocol(
+            "unexpected action or short UDP connect response",
+        ));
+    }
+    read_u64_be(packet, 8)
+}
 
-                let peers_raw = packet.get(20..).unwrap_or_default();
-                if !peers_raw.len().is_multiple_of(6) {
-                    return Err(Error::UdpProtocol(
-                        "UDP compact peers payload not divisible by 6",
-                    ));
-                }
-                let (chunks, _) = peers_raw.as_chunks::<6>();
-                let peers = chunks
-                    .iter()
-                    .map(|c| {
-                        Peer::new(
-                            Ipv4Addr::new(c[0], c[1], c[2], c[3]),
-                            u16::from_be_bytes([c[4], c[5]]),
-                        )
-                    })
-                    .collect();
-
-                return Ok(Response {
-                    interval,
-                    min_interval: None,
-                    complete: Some(seeders),
-                    incomplete: Some(leechers),
-                    peers,
-                });
-            }
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) if attempt < max_retries => {}
-            Err(_) => return Err(Error::Timeout),
-        }
+fn parse_announce_response(
+    packet: &[u8],
+    expected_tx: u32,
+) -> Result<Response> {
+    let action = parse_udp_header(packet, expected_tx)?;
+    if action != ACTION_ANNOUNCE || packet.len() < 20 {
+        return Err(Error::UdpProtocol("invalid UDP announce response header"));
     }
 
-    Err(Error::Timeout)
+    let interval = read_u32_be(packet, 8)?;
+    let leechers = read_u32_be(packet, 12)?;
+    let seeders = read_u32_be(packet, 16)?;
+    let peers = parse_compact_udp_peers(packet.get(20..).unwrap_or_default())?;
+
+    Ok(Response {
+        interval,
+        min_interval: None,
+        complete: Some(seeders),
+        incomplete: Some(leechers),
+        peers,
+    })
+}
+
+fn parse_compact_udp_peers(peers_raw: &[u8]) -> Result<Vec<Peer>> {
+    if !peers_raw.len().is_multiple_of(6) {
+        return Err(Error::UdpProtocol(
+            "UDP compact peers payload not divisible by 6",
+        ));
+    }
+    let (chunks, _) = peers_raw.as_chunks::<6>();
+    Ok(chunks
+        .iter()
+        .map(|c| {
+            Peer::new(
+                Ipv4Addr::new(c[0], c[1], c[2], c[3]),
+                u16::from_be_bytes([c[4], c[5]]),
+            )
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -271,6 +286,7 @@ mod tests {
             assert_eq!(len, 98);
             let tx_id = &buf[12..16];
             let mut ann_resp = Vec::with_capacity(26);
+
             ann_resp.extend_from_slice(&1u32.to_be_bytes());
             ann_resp.extend_from_slice(tx_id);
             ann_resp.extend_from_slice(&600u32.to_be_bytes()); // interval

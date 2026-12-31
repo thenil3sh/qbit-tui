@@ -32,83 +32,73 @@ impl TryFrom<&[u8]> for Response {
             .map_err(|e| Error::Bencode(Cow::Owned(e.to_string())))?
             .ok_or(Error::Bencode(Cow::Borrowed("empty tracker response")))?;
 
-        let Object::Dict(mut dict) = obj else {
+        let Object::Dict(dict) = obj else {
             return Err(Error::Bencode(Cow::Borrowed(
                 "expected top-level bencoded dictionary",
             )));
         };
 
-        let mut failure_reason: Option<String> = None;
-        let mut interval: Option<u32> = None;
-        let mut min_interval: Option<u32> = None;
-        let mut complete: Option<u32> = None;
-        let mut incomplete: Option<u32> = None;
-        let mut peers: Option<Vec<Peer>> = None;
+        decode_response_dict(dict)
+    }
+}
 
-        while let Some((key, val)) = dict
-            .next_pair()
-            .map_err(|e| Error::Bencode(Cow::Owned(e.to_string())))?
-        {
-            match key {
-                b"failure reason" => {
-                    if let Object::Bytes(b) = val {
-                        failure_reason =
-                            Some(String::from_utf8_lossy(b).into_owned());
-                    }
-                }
-                b"interval" => {
-                    if let Object::Integer(s) = val {
-                        interval = s.parse::<u32>().ok();
-                    }
-                }
-                b"min interval" => {
-                    if let Object::Integer(s) = val {
-                        min_interval = s.parse::<u32>().ok();
-                    }
-                }
-                b"complete" => {
-                    if let Object::Integer(s) = val {
-                        complete = s.parse::<u32>().ok();
-                    }
-                }
-                b"incomplete" => {
-                    if let Object::Integer(s) = val {
-                        incomplete = s.parse::<u32>().ok();
-                    }
-                }
-                b"peers" => match val {
-                    Object::Bytes(raw) => {
-                        peers = Some(parse_compact_peers(raw)?);
-                    }
-                    Object::List(list) => {
-                        peers = Some(parse_dict_peers(list)?);
-                    }
-                    _ => {
-                        return Err(Error::Bencode(Cow::Borrowed(
-                            "unexpected type for tracker peers field",
-                        )));
-                    }
-                },
-                _ => {
-                    skip_object(val)?;
+fn decode_response_dict(
+    mut dict: bendy::decoding::DictDecoder<'_, '_>,
+) -> Result<Response> {
+    let mut failure_reason: Option<String> = None;
+    let mut interval: Option<u32> = None;
+    let mut min_interval: Option<u32> = None;
+    let mut complete: Option<u32> = None;
+    let mut incomplete: Option<u32> = None;
+    let mut peers: Option<Vec<Peer>> = None;
+
+    while let Some((key, val)) = dict
+        .next_pair()
+        .map_err(|e| Error::Bencode(Cow::Owned(e.to_string())))?
+    {
+        match key {
+            b"failure reason" => {
+                if let Object::Bytes(b) = val {
+                    failure_reason =
+                        Some(String::from_utf8_lossy(b).into_owned());
                 }
             }
+            b"interval" => interval = parse_u32_object(&val),
+            b"min interval" => min_interval = parse_u32_object(&val),
+            b"complete" => complete = parse_u32_object(&val),
+            b"incomplete" => incomplete = parse_u32_object(&val),
+            b"peers" => peers = Some(decode_peers_field(val)?),
+            _ => skip_object(val)?,
         }
+    }
 
-        if let Some(reason) = failure_reason {
-            return Err(Error::FailureReason(reason));
-        }
+    if let Some(reason) = failure_reason {
+        return Err(Error::FailureReason(reason));
+    }
 
-        let interval = interval.unwrap_or(900);
-        let peers = peers.unwrap_or_default();
+    Ok(Response {
+        interval: interval.unwrap_or(900),
+        min_interval,
+        complete,
+        incomplete,
+        peers: peers.unwrap_or_default(),
+    })
+}
 
-        Ok(Self {
-            interval,
-            min_interval,
-            complete,
-            incomplete,
-            peers,
-        })
+fn parse_u32_object(val: &Object<'_, '_>) -> Option<u32> {
+    match val {
+        Object::Integer(s) => s.parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn decode_peers_field(val: Object<'_, '_>) -> Result<Vec<Peer>> {
+    match val {
+        Object::Bytes(raw) => parse_compact_peers(raw),
+        Object::List(list) => parse_dict_peers(list),
+        _ => Err(Error::Bencode(Cow::Borrowed(
+            "unexpected type for tracker peers field",
+        ))),
     }
 }
 
@@ -164,52 +154,57 @@ fn parse_dict_peers(
         .next_object()
         .map_err(|e| Error::Bencode(Cow::Owned(e.to_string())))?
     {
-        let Object::Dict(mut dict) = item else {
+        let Object::Dict(dict) = item else {
             return Err(Error::Bencode(Cow::Borrowed(
                 "expected dictionary inside peers list",
             )));
         };
-
-        let mut ip: Option<Ipv4Addr> = None;
-        let mut port: Option<u16> = None;
-        let mut id: Option<Id> = None;
-
-        while let Some((k, v)) = dict
-            .next_pair()
-            .map_err(|e| Error::Bencode(Cow::Owned(e.to_string())))?
-        {
-            match k {
-                b"ip" => {
-                    if let Object::Bytes(b) = v {
-                        let s = std::str::from_utf8(b).map_err(|e| {
-                            Error::Bencode(Cow::Owned(e.to_string()))
-                        })?;
-                        ip = s.parse::<Ipv4Addr>().ok();
-                    }
-                }
-                b"port" => {
-                    if let Object::Integer(s) = v {
-                        port = s.parse::<u16>().ok();
-                    }
-                }
-                b"peer id" | b"id" => {
-                    if let Object::Bytes(b) = v
-                        && let Ok(arr) = <[u8; 20]>::try_from(b)
-                    {
-                        id = Some(Id::from(arr));
-                    }
-                }
-                _ => {
-                    skip_object(v)?;
-                }
-            }
-        }
-
-        if let (Some(ip), Some(port)) = (ip, port) {
-            peers.push(Peer { ip, port, id });
+        if let Some(peer) = parse_dict_peer(dict)? {
+            peers.push(peer);
         }
     }
     Ok(peers)
+}
+
+fn parse_dict_peer(
+    mut dict: bendy::decoding::DictDecoder<'_, '_>,
+) -> Result<Option<Peer>> {
+    let mut ip: Option<Ipv4Addr> = None;
+    let mut port: Option<u16> = None;
+    let mut id: Option<Id> = None;
+
+    while let Some((k, v)) = dict
+        .next_pair()
+        .map_err(|e| Error::Bencode(Cow::Owned(e.to_string())))?
+    {
+        match k {
+            b"ip" => {
+                if let Object::Bytes(b) = v {
+                    let s = std::str::from_utf8(b).map_err(|e| {
+                        Error::Bencode(Cow::Owned(e.to_string()))
+                    })?;
+                    ip = s.parse::<Ipv4Addr>().ok();
+                }
+            }
+            b"port" => {
+                if let Object::Integer(s) = v {
+                    port = s.parse::<u16>().ok();
+                }
+            }
+            b"peer id" | b"id" => {
+                if let Object::Bytes(b) = v
+                    && let Ok(arr) = <[u8; 20]>::try_from(b)
+                {
+                    id = Some(Id::from(arr));
+                }
+            }
+            _ => {
+                skip_object(v)?;
+            }
+        }
+    }
+
+    Ok(ip.zip(port).map(|(ip, port)| Peer { ip, port, id }))
 }
 
 #[cfg(test)]
