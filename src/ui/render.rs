@@ -1,4 +1,4 @@
-use qbit::engine::TorrentStatus;
+use qbit::engine::{PeerSnapshot, TorrentSnapshot, TorrentStatus};
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -58,33 +58,7 @@ impl App {
         ])
         .style(Style::new().bold().fg(Color::Yellow));
 
-        let rows = self.snapshot.torrents.iter().map(|t| {
-            let status_color = match t.status {
-                TorrentStatus::Downloading => Color::Cyan,
-                TorrentStatus::Seeding => Color::Green,
-                TorrentStatus::Checking => Color::Yellow,
-                TorrentStatus::Paused => Color::DarkGray,
-                TorrentStatus::Completed => Color::Blue,
-                TorrentStatus::Error(_) => Color::Red,
-            };
-            let pct = format!("{:5.1}%", t.progress_ratio() * 100.0);
-            let eta =
-                t.eta_seconds().map_or_else(|| "-".to_string(), format_eta);
-
-            Row::new(vec![
-                Cell::from(t.name.clone()),
-                Cell::from(Span::styled(
-                    t.status.label(),
-                    Style::new().fg(status_color).bold(),
-                )),
-                Cell::from(pct),
-                Cell::from(format_bytes(t.total_length)),
-                Cell::from(format_rate(t.down_rate_bps)),
-                Cell::from(format_rate(t.up_rate_bps)),
-                Cell::from(eta),
-                Cell::from(t.peers.len().to_string()),
-            ])
-        });
+        let rows = self.snapshot.torrents.iter().map(torrent_row);
 
         let table = Table::new(
             rows,
@@ -204,24 +178,7 @@ impl App {
             Row::new(["Address", "Client", "Flags", "Down", "Up", "Rx", "Tx"])
                 .style(Style::new().bold().fg(Color::Yellow));
 
-        let rows = t.peers.iter().skip(self.detail_scroll).map(|p| {
-            let flags = format!(
-                "{}{}{}{}",
-                if p.flags.am_choking() { 'C' } else { 'U' },
-                if p.flags.am_interested() { 'I' } else { '-' },
-                if p.flags.is_choking() { 'c' } else { 'u' },
-                if p.flags.is_interested() { 'i' } else { '-' },
-            );
-            Row::new(vec![
-                Cell::from(p.addr.to_string()),
-                Cell::from(p.client.clone()),
-                Cell::from(flags),
-                Cell::from(format_rate(p.down_rate_bps)),
-                Cell::from(format_rate(p.up_rate_bps)),
-                Cell::from(format_bytes(p.downloaded_bytes)),
-                Cell::from(format_bytes(p.uploaded_bytes)),
-            ])
-        });
+        let rows = t.peers.iter().skip(self.detail_scroll).map(peer_row);
 
         let table = Table::new(
             rows,
@@ -394,4 +351,50 @@ impl Widget for &mut App {
             App::render_add_modal(modal, area, buf);
         }
     }
+}
+
+fn torrent_row(t: &TorrentSnapshot) -> Row<'_> {
+    let status_color = match t.status {
+        TorrentStatus::Downloading => Color::Cyan,
+        TorrentStatus::Seeding => Color::Green,
+        TorrentStatus::Checking => Color::Yellow,
+        TorrentStatus::Paused => Color::DarkGray,
+        TorrentStatus::Completed => Color::Blue,
+        TorrentStatus::Error(_) => Color::Red,
+    };
+    let pct = format!("{:5.1}%", t.progress_ratio() * 100.0);
+    let eta = t.eta_seconds().map_or_else(|| "-".to_string(), format_eta);
+
+    Row::new(vec![
+        Cell::from(t.name.clone()),
+        Cell::from(Span::styled(
+            t.status.label(),
+            Style::new().fg(status_color).bold(),
+        )),
+        Cell::from(pct),
+        Cell::from(format_bytes(t.total_length)),
+        Cell::from(format_rate(t.down_rate_bps)),
+        Cell::from(format_rate(t.up_rate_bps)),
+        Cell::from(eta),
+        Cell::from(t.peers.len().to_string()),
+    ])
+}
+
+fn peer_row(p: &PeerSnapshot) -> Row<'_> {
+    let flags = format!(
+        "{}{}{}{}",
+        if p.flags.am_choking() { 'C' } else { 'U' },
+        if p.flags.am_interested() { 'I' } else { '-' },
+        if p.flags.is_choking() { 'c' } else { 'u' },
+        if p.flags.is_interested() { 'i' } else { '-' },
+    );
+    Row::new(vec![
+        Cell::from(p.addr.to_string()),
+        Cell::from(p.client.clone()),
+        Cell::from(flags),
+        Cell::from(format_rate(p.down_rate_bps)),
+        Cell::from(format_rate(p.up_rate_bps)),
+        Cell::from(format_bytes(p.downloaded_bytes)),
+        Cell::from(format_bytes(p.uploaded_bytes)),
+    ])
 }

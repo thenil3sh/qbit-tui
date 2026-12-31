@@ -9,7 +9,9 @@ use crossterm::event::EventStream;
 use futures::StreamExt;
 use qbit::{
     cli::Cli,
-    engine::{Engine, EngineHandle, TorrentStatus},
+    engine::{
+        ClientSnapshot, Engine, EngineConfig, EngineHandle, TorrentStatus,
+    },
 };
 use ratatui::{DefaultTerminal, widgets::Widget};
 use tokio::{io, signal, time::MissedTickBehavior};
@@ -30,28 +32,39 @@ async fn main() -> anyhow::Result<()> {
     let config = cli.to_engine_config();
 
     if cli.headless {
-        init_headless_tracing();
-        if cli.torrents.is_empty() {
-            anyhow::bail!("--headless requires at least one .torrent file");
-        }
-        let engine = Engine::start(config).await?;
-        let mut loaded = 0usize;
-        for path in &cli.torrents {
-            match engine.add_torrent_file(path).await {
-                Ok(_) => loaded += 1,
-                Err(err) => {
-                    error!(path = %path.display(), error = %err, "failed to load torrent");
-                }
+        run_headless_mode(&cli, config).await
+    } else {
+        run_tui_mode(&cli, config).await
+    }
+}
+
+async fn run_headless_mode(
+    cli: &Cli,
+    config: EngineConfig,
+) -> anyhow::Result<()> {
+    init_headless_tracing();
+    if cli.torrents.is_empty() {
+        anyhow::bail!("--headless requires at least one .torrent file");
+    }
+    let engine = Engine::start(config).await?;
+    let mut loaded = 0usize;
+    for path in &cli.torrents {
+        match engine.add_torrent_file(path).await {
+            Ok(_) => loaded += 1,
+            Err(err) => {
+                error!(path = %path.display(), error = %err, "failed to load torrent");
             }
         }
-        if loaded == 0 {
-            engine.shutdown().await;
-            anyhow::bail!("failed to load any torrent files in headless mode");
-        }
-        run_headless(engine, true).await;
-        return Ok(());
     }
+    if loaded == 0 {
+        engine.shutdown().await;
+        anyhow::bail!("failed to load any torrent files in headless mode");
+    }
+    run_headless(engine, true).await;
+    Ok(())
+}
 
+async fn run_tui_mode(cli: &Cli, config: EngineConfig) -> anyhow::Result<()> {
     let logs = LogBuffer::new();
     init_tui_tracing(logs.clone());
 
@@ -125,21 +138,7 @@ async fn run_headless(engine: EngineHandle, exit_when_all_completed: bool) {
             }
             _ = ticker.tick() => {
                 let snap = snap_rx.borrow_and_update().clone();
-                for t in &snap.torrents {
-                    println!(
-                        "[{}] {} {:5.1}% ({}/{}) | {} | ↓ {} ↑ {} | peers: {}",
-                        t.status.label(),
-                        t.name,
-                        t.progress_ratio() * 100.0,
-                        t.completed_pieces,
-                        t.num_pieces,
-                        format_bytes(t.total_length),
-                        format_rate(t.down_rate_bps),
-                        format_rate(t.up_rate_bps),
-                        t.peers.len(),
-                    );
-                }
-
+                print_headless_status(&snap);
                 if exit_when_all_completed
                     && !snap.torrents.is_empty()
                     && snap.torrents.iter().all(|t| t.status == TorrentStatus::Completed)
@@ -152,6 +151,23 @@ async fn run_headless(engine: EngineHandle, exit_when_all_completed: bool) {
     }
 
     engine.shutdown().await;
+}
+
+fn print_headless_status(snap: &ClientSnapshot) {
+    for t in &snap.torrents {
+        println!(
+            "[{}] {} {:5.1}% ({}/{}) | {} | ↓ {} ↑ {} | peers: {}",
+            t.status.label(),
+            t.name,
+            t.progress_ratio() * 100.0,
+            t.completed_pieces,
+            t.num_pieces,
+            format_bytes(t.total_length),
+            format_rate(t.down_rate_bps),
+            format_rate(t.up_rate_bps),
+            t.peers.len(),
+        );
+    }
 }
 
 async fn run_tui(

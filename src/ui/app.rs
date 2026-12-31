@@ -93,11 +93,17 @@ impl App {
             self.selected_torrent = 0;
             self.table_state.select(None);
         } else {
-            if self.selected_torrent >= self.snapshot.torrents.len() {
-                self.selected_torrent = self.snapshot.torrents.len() - 1;
-            }
-            self.table_state.select(Some(self.selected_torrent));
+            let clamped =
+                self.selected_torrent.min(self.snapshot.torrents.len() - 1);
+            self.selected_torrent = clamped;
+            self.table_state.select(Some(clamped));
         }
+    }
+
+    fn select_torrent(&mut self, index: usize) {
+        self.selected_torrent = index;
+        self.table_state.select(Some(index));
+        self.detail_scroll = 0;
     }
 
     pub fn take_actions(&mut self) -> Vec<UiAction> {
@@ -141,13 +147,13 @@ impl App {
             return;
         }
 
+        self.handle_main_key(key);
+    }
+
+    fn handle_main_key(&mut self, key: &KeyEvent) {
         match key.code {
-            KeyCode::Char('q' | 'Q') => {
-                self.should_quit = true;
-            }
-            KeyCode::Char('h' | 'H' | '?') => {
-                self.show_help = true;
-            }
+            KeyCode::Char('q' | 'Q') => self.should_quit = true,
+            KeyCode::Char('h' | 'H' | '?') => self.show_help = true,
             KeyCode::Char('a' | 'A') => {
                 self.add_modal = Some(AddTorrentModal::default());
             }
@@ -155,32 +161,17 @@ impl App {
                 self.active_tab = self.active_tab.next();
                 self.detail_scroll = 0;
             }
-            KeyCode::Char('1') => {
-                self.active_tab = DetailTab::Overview;
-                self.detail_scroll = 0;
-            }
-            KeyCode::Char('2') => {
-                self.active_tab = DetailTab::Peers;
-                self.detail_scroll = 0;
-            }
-            KeyCode::Char('3') => {
-                self.active_tab = DetailTab::Logs;
-                self.detail_scroll = 0;
-            }
+            KeyCode::Char('1') => self.set_tab(DetailTab::Overview),
+            KeyCode::Char('2') => self.set_tab(DetailTab::Peers),
+            KeyCode::Char('3') => self.set_tab(DetailTab::Logs),
             KeyCode::Down | KeyCode::Char('j') => {
-                if !self.snapshot.torrents.is_empty()
-                    && self.selected_torrent + 1 < self.snapshot.torrents.len()
-                {
-                    self.selected_torrent += 1;
-                    self.table_state.select(Some(self.selected_torrent));
-                    self.detail_scroll = 0;
+                if self.selected_torrent + 1 < self.snapshot.torrents.len() {
+                    self.select_torrent(self.selected_torrent + 1);
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                if self.selected_torrent > 0 {
-                    self.selected_torrent -= 1;
-                    self.table_state.select(Some(self.selected_torrent));
-                    self.detail_scroll = 0;
+                if let Some(prev) = self.selected_torrent.checked_sub(1) {
+                    self.select_torrent(prev);
                 }
             }
             KeyCode::PageDown | KeyCode::Char('J') => {
@@ -189,22 +180,30 @@ impl App {
             KeyCode::PageUp | KeyCode::Char('K') => {
                 self.detail_scroll = self.detail_scroll.saturating_sub(3);
             }
-            KeyCode::Char(' ') => {
-                if let Some(torrent) = self.selected_torrent_snapshot() {
-                    let is_paused = torrent.status == TorrentStatus::Paused;
-                    self.actions.push_back(UiAction::TogglePause {
-                        info_hash: torrent.info_hash,
-                        is_paused,
-                    });
-                }
-            }
-            KeyCode::Char('r' | 'R') => {
-                if let Some(torrent) = self.selected_torrent_snapshot() {
-                    self.actions
-                        .push_back(UiAction::Recheck(torrent.info_hash));
-                }
-            }
+            KeyCode::Char(' ') => self.queue_toggle_pause(),
+            KeyCode::Char('r' | 'R') => self.queue_recheck(),
             _ => {}
+        }
+    }
+
+    const fn set_tab(&mut self, tab: DetailTab) {
+        self.active_tab = tab;
+        self.detail_scroll = 0;
+    }
+
+    fn queue_toggle_pause(&mut self) {
+        if let Some(torrent) = self.selected_torrent_snapshot() {
+            let is_paused = torrent.status == TorrentStatus::Paused;
+            self.actions.push_back(UiAction::TogglePause {
+                info_hash: torrent.info_hash,
+                is_paused,
+            });
+        }
+    }
+
+    fn queue_recheck(&mut self) {
+        if let Some(torrent) = self.selected_torrent_snapshot() {
+            self.actions.push_back(UiAction::Recheck(torrent.info_hash));
         }
     }
 
