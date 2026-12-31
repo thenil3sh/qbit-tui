@@ -11,19 +11,26 @@ use crate::torrent::{
     info::{FileMode, NormalisedInfo},
 };
 
+/// Linearized list of torrent payload files with sanitized final and staging paths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileLayout {
     pub(crate) files: Vec<FileEntry>,
 }
 
+/// Single file entry within a [`FileLayout`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEntry {
+    /// Final destination path on disk.
     pub final_path: PathBuf,
+    /// Temporary `.qbit.part` staging path used while downloading.
     pub part_path: PathBuf,
+    /// File length in bytes.
     pub length: u64,
+    /// Linearized byte offset within the torrent's virtual byte space.
     pub offset: u64,
 }
 
+/// Shared reference-counted [`FileLayout`].
 pub type AtomicFileLayout = Arc<FileLayout>;
 
 fn sanitize_component(segment: &str) -> torrent::Result<&str> {
@@ -123,6 +130,7 @@ impl FileLayout {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::torrent::{Info, InfoHash, info::InfoFile};

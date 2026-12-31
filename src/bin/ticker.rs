@@ -1,3 +1,5 @@
+//! Minimal Tokio `interval` tick-behavior scratch binary.
+
 use tokio::time::{self, Duration};
 
 #[tokio::main]

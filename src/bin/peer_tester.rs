@@ -1,3 +1,5 @@
+//! Standalone integration harness for testing `PeerSession` + `Committer` against live peers.
+
 use std::{
     env,
     sync::{

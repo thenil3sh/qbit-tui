@@ -1,3 +1,5 @@
+//! CLI harness testing parallel BEP-3 peer handshakes against sample peers.
+
 use std::time::Duration;
 
 use qbit::{

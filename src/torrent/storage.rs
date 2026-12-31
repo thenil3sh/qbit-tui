@@ -133,6 +133,7 @@ pub async fn finalize_layout(layout: &FileLayout) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use serde_bytes::ByteBuf;
     use tempfile::TempDir;

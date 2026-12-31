@@ -15,8 +15,11 @@ use crate::peer::id::Id;
 /// Commands dispatched from the torrent coordinator / choker to an active `PeerSession`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionCommand {
+    /// Update whether we are choking the remote peer (`true` = choke).
     SetChoking(bool),
+    /// Cancel any in-flight requests for the given piece index.
     CancelPiece(u32),
+    /// Request graceful session loop termination.
     Shutdown,
 }
 
@@ -43,48 +46,58 @@ impl PeerWireFlags {
     /// Default BEP-3 initial connection state: both sides choking, neither interested.
     pub const INITIAL: Self = Self(Self::IS_CHOKING | Self::AM_CHOKING);
 
+    /// Constructs flags from the lower 4 bits of `bits`.
     #[must_use]
     pub const fn from_bits(bits: u8) -> Self {
         Self(bits & Self::ALL_MASK)
     }
 
+    /// Returns the underlying packed 4-bit mask.
     #[must_use]
     pub const fn bits(self) -> u8 {
         self.0
     }
 
+    /// Returns `true` if the remote peer is choking us.
     #[must_use]
     pub const fn is_choking(self) -> bool {
         (self.0 & Self::IS_CHOKING) != 0
     }
 
+    /// Returns `true` if the remote peer is interested in our pieces.
     #[must_use]
     pub const fn is_interested(self) -> bool {
         (self.0 & Self::IS_INTERESTED) != 0
     }
 
+    /// Returns `true` if we are choking the remote peer.
     #[must_use]
     pub const fn am_choking(self) -> bool {
         (self.0 & Self::AM_CHOKING) != 0
     }
 
+    /// Returns `true` if we are interested in the remote peer's pieces.
     #[must_use]
     pub const fn am_interested(self) -> bool {
         (self.0 & Self::AM_INTERESTED) != 0
     }
 
+    /// Sets whether the remote peer is choking us.
     pub const fn set_is_choking(&mut self, value: bool) {
         self.set_bit(Self::IS_CHOKING, value);
     }
 
+    /// Sets whether the remote peer is interested in our pieces.
     pub const fn set_is_interested(&mut self, value: bool) {
         self.set_bit(Self::IS_INTERESTED, value);
     }
 
+    /// Sets whether we are choking the remote peer.
     pub const fn set_am_choking(&mut self, value: bool) {
         self.set_bit(Self::AM_CHOKING, value);
     }
 
+    /// Sets whether we are interested in the remote peer's pieces.
     pub const fn set_am_interested(&mut self, value: bool) {
         self.set_bit(Self::AM_INTERESTED, value);
     }
@@ -102,7 +115,9 @@ impl PeerWireFlags {
 /// and the choking coordinator / TUI snapshot loop.
 #[derive(Debug)]
 pub struct PeerMetrics {
+    /// Remote peer socket address.
     pub addr: SocketAddr,
+    /// Optional 20-byte peer ID.
     pub peer_id: Option<Id>,
     downloaded_bytes: AtomicU64,
     uploaded_bytes: AtomicU64,
@@ -114,6 +129,7 @@ pub struct PeerMetrics {
 }
 
 impl PeerMetrics {
+    /// Creates zeroed metrics initialized to [`PeerWireFlags::INITIAL`].
     #[must_use]
     pub const fn new(addr: SocketAddr, peer_id: Option<Id>) -> Self {
         Self {
@@ -129,58 +145,70 @@ impl PeerMetrics {
         }
     }
 
+    /// Adds `bytes` to the cumulative downloaded counter.
     pub fn add_downloaded(&self, bytes: u64) {
         self.downloaded_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// Adds `bytes` to the cumulative uploaded counter.
     pub fn add_uploaded(&self, bytes: u64) {
         self.uploaded_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// Stores the peer's current [`PeerWireFlags`] atomically.
     pub fn set_flags(&self, flags: PeerWireFlags) {
         self.flags.store(flags.bits(), Ordering::Relaxed);
     }
 
+    /// Loads the peer's current [`PeerWireFlags`] atomically.
     #[must_use]
     pub fn flags(&self) -> PeerWireFlags {
         PeerWireFlags::from_bits(self.flags.load(Ordering::Relaxed))
     }
 
+    /// Returns total downloaded bytes recorded for this peer.
     #[must_use]
     pub fn downloaded_bytes(&self) -> u64 {
         self.downloaded_bytes.load(Ordering::Relaxed)
     }
 
+    /// Returns total uploaded bytes recorded for this peer.
     #[must_use]
     pub fn uploaded_bytes(&self) -> u64 {
         self.uploaded_bytes.load(Ordering::Relaxed)
     }
 
+    /// Returns smoothed download rate in bytes/sec.
     #[must_use]
     pub fn down_rate_bps(&self) -> u64 {
         self.down_rate_bps.load(Ordering::Relaxed)
     }
 
+    /// Returns smoothed upload rate in bytes/sec.
     #[must_use]
     pub fn up_rate_bps(&self) -> u64 {
         self.up_rate_bps.load(Ordering::Relaxed)
     }
 
+    /// Returns `true` if the remote peer is choking us.
     #[must_use]
     pub fn is_choking(&self) -> bool {
         self.flags().is_choking()
     }
 
+    /// Returns `true` if the remote peer is interested in our pieces.
     #[must_use]
     pub fn is_interested(&self) -> bool {
         self.flags().is_interested()
     }
 
+    /// Returns `true` if we are choking the remote peer.
     #[must_use]
     pub fn am_choking(&self) -> bool {
         self.flags().am_choking()
     }
 
+    /// Returns `true` if we are interested in the remote peer's pieces.
     #[must_use]
     pub fn am_interested(&self) -> bool {
         self.flags().am_interested()
@@ -247,6 +275,7 @@ impl Default for ChokeCoordinator {
 }
 
 impl ChokeCoordinator {
+    /// Creates a coordinator allowing up to `max_unchoked` regular unchoke slots (minimum 1).
     #[must_use]
     pub fn new(max_unchoked: usize) -> Self {
         Self {
@@ -287,28 +316,33 @@ impl ChokeCoordinator {
         self.peers.remove(&id).map(|p| p.metrics)
     }
 
+    /// Returns the number of currently registered peer sessions.
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.peers.len()
     }
 
+    /// Returns cloned handles to every registered peer's [`PeerMetrics`].
     #[must_use]
     pub fn metrics_snapshot(&self) -> Vec<Arc<PeerMetrics>> {
         self.peers.values().map(|p| p.metrics.clone()).collect()
     }
 
+    /// Recomputes smoothed throughput rates for all registered peers over `elapsed`.
     pub fn sample_rates(&self, elapsed: Duration) {
         for peer in self.peers.values() {
             peer.metrics.sample_rates(elapsed);
         }
     }
 
+    /// Broadcasts a non-blocking `CancelPiece` command to all registered sessions.
     pub fn broadcast_cancel(&self, piece_index: u32) {
         for peer in self.peers.values() {
             let _ = peer.tx.try_send(SessionCommand::CancelPiece(piece_index));
         }
     }
 
+    /// Sends `SessionCommand::Shutdown` to all registered sessions.
     pub async fn shutdown_all(&self) {
         for peer in self.peers.values() {
             let _ = peer.tx.send(SessionCommand::Shutdown).await;
@@ -409,6 +443,7 @@ impl ChokeCoordinator {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 

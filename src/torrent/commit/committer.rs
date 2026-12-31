@@ -45,6 +45,8 @@ impl CommitterHandle {
     }
 }
 
+/// Single-writer asynchronous disk committer owning staging file handles and
+/// persisting piece completion to [`torrent::State`].
 pub struct Committer {
     receiver: mpsc::Receiver<Job>,
     state: Arc<Mutex<torrent::State>>,
@@ -80,6 +82,7 @@ where
 }
 
 impl Committer {
+    /// Creates a [`Committer`] and its cloneable [`CommitterHandle`].
     #[must_use]
     pub fn new(
         state: Arc<Mutex<torrent::State>>,

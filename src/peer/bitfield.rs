@@ -281,17 +281,27 @@ impl AsRef<[u8]> for Bitfield {
     }
 }
 
+/// Convenience `Result` alias for [`Bitfield`] operations.
 pub type Result<T> = std::result::Result<T, self::Error>;
 
+/// Errors returned by [`Bitfield`] operations.
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+    /// Piece index exceeds `bitfield.len()`.
     #[error("bitfield index specified is out of bounds")]
     IndexOutOfBound,
+    /// Raw byte slice length does not match expected bitfield byte length.
     #[error("Unexpected length of bitfield (expected {expected}, got {got})")]
-    InvalidLength { expected: usize, got: usize },
+    InvalidLength {
+        /// Expected byte length (`total_pieces.div_ceil(8)`).
+        expected: usize,
+        /// Actual byte length provided.
+        got: usize,
+    },
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use crate::peer::Bitfield;
 
@@ -324,7 +334,7 @@ mod tests {
         assert!(bf.update(10).is_err());
         assert!(bf.update(8).is_ok());
 
-        assert_eq!(bf.bitfield.as_ref(), &[0b00010000, 0b10000000]);
+        assert_eq!(bf.bitfield.as_ref(), &[0b0001_0000, 0b1000_0000]);
         assert_eq!(bf.count_ones(), 2);
     }
 
@@ -350,14 +360,14 @@ mod tests {
         let mut bitfield = Bitfield::new(11);
         let longer = [0, 1, 4, 2, 10];
         let smaller = [3];
-        let copyable = [0b00000001, 0b00000010];
+        let copyable = [0b0000_0001, 0b0000_0010];
 
         assert!(bitfield.update_from_peer(longer).is_err());
         assert!(bitfield.update_from_peer(smaller).is_err());
         assert!(bitfield.update_from_peer(copyable).is_ok());
 
         // passes because Bitfield::clear_unused_trail_units removes trailing unused bits
-        assert_eq!(bitfield.as_ref(), &[0b00000001, 0b00000000]);
+        assert_eq!(bitfield.as_ref(), &[0b0000_0001, 0b0000_0000]);
     }
 
     #[test]

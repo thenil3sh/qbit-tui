@@ -8,11 +8,16 @@ use crate::torrent::{
 /// Validated, pre-indexed representation of a torrent's `info` dictionary.
 #[derive(Clone, Debug)]
 pub struct NormalisedInfo {
+    /// Display name of the torrent file or root directory.
     pub name: String,
     pub(crate) piece_length: u32,
+    /// Concatenated 20-byte SHA-1 piece digests.
     pub pieces: ByteBuf,
+    /// 20-byte SHA-1 digest of the raw `info` dictionary.
     pub info_hash: InfoHash,
+    /// Precomputed total payload size in bytes.
     pub total_length: u64,
+    /// Single-file or multi-file payload descriptor.
     pub file_mode: FileMode,
     num_pieces: u32,
 }
@@ -146,6 +151,7 @@ impl TryFrom<&RawInfo> for NormalisedInfo {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

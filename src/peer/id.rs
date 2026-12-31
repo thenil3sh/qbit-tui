@@ -6,6 +6,7 @@ use serde::Deserialize;
 /// Process-wide `BitTorrent` peer ID (`-OREKOO-` + 12 random bytes).
 pub static PEER_ID: LazyLock<Id> = LazyLock::new(Id::new);
 
+/// 20-byte `BitTorrent` peer identifier.
 #[derive(Deserialize, Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Id([u8; 20]);
 
@@ -26,6 +27,7 @@ impl Id {
         Self(byte_array)
     }
 
+    /// Returns the raw 20-byte peer ID array.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 20] {
         &self.0

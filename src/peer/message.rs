@@ -5,28 +5,48 @@ use std::{
 
 use bytes::{BufMut, Bytes, BytesMut};
 
+/// BEP-3 peer wire protocol message.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Message {
+    /// Zero-length keep-alive heartbeat.
     KeepAlive,
+    /// Sender is choking the receiver.
     Choke,
+    /// Sender is unchoking the receiver.
     Unchoke,
+    /// Sender is interested in pieces held by the receiver.
     Interested,
+    /// Sender is no longer interested in pieces held by the receiver.
     NotInterested,
+    /// Announces completion/availability of a single piece index.
     Have(u32),
+    /// Initial compact bitfield of available pieces.
     Bitfield(Bytes),
+    /// Requests a contiguous block `[offset, offset + length)` of `index`.
     Request {
+        /// Zero-based piece index.
         index: u32,
+        /// Byte offset within the piece.
         offset: u32,
+        /// Requested block byte length.
         length: u32,
     },
+    /// Delivers a block payload `[offset, offset + data.len())` of `index`.
     Piece {
+        /// Zero-based piece index.
         index: u32,
+        /// Byte offset within the piece.
         offset: u32,
+        /// Raw block bytes.
         data: Bytes,
     },
+    /// Cancels an earlier [`Message::Request`].
     Cancel {
+        /// Zero-based piece index.
         index: u32,
+        /// Byte offset within the piece.
         offset: u32,
+        /// Cancelled block byte length.
         length: u32,
     },
 }
@@ -313,6 +333,7 @@ impl Message {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod test {
     use crate::peer::Message;
     use bytes::Bytes;

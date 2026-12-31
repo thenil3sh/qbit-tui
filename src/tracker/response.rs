@@ -7,12 +7,18 @@ use crate::{
     tracker::{Error, Result},
 };
 
+/// Decoded BEP-3 / BEP-23 tracker announce response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
+    /// Recommended interval between regular announces, in seconds.
     pub interval: u32,
+    /// Optional minimum announce interval, in seconds.
     pub min_interval: Option<u32>,
+    /// Optional seeder count reported by the tracker.
     pub complete: Option<u32>,
+    /// Optional leecher count reported by the tracker.
     pub incomplete: Option<u32>,
+    /// Returned peer endpoints.
     pub peers: Vec<Peer>,
 }
 
@@ -207,6 +213,7 @@ fn parse_dict_peers(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -220,7 +227,7 @@ mod tests {
             complete: None,
             incomplete: None,
             peers: vec![
-                Peer::new(Ipv4Addr::new(0, 0, 0, 0), 3421),
+                Peer::new(Ipv4Addr::UNSPECIFIED, 3421),
                 Peer::new(Ipv4Addr::new(1, 2, 3, 4), 1234),
             ],
         };
@@ -241,7 +248,7 @@ mod tests {
         assert_eq!(
             parsed.peers,
             vec![
-                Peer::new(Ipv4Addr::new(127, 0, 0, 1), 6881),
+                Peer::new(Ipv4Addr::LOCALHOST, 6881),
                 Peer::new(Ipv4Addr::new(192, 168, 1, 10), 51413),
             ]
         );

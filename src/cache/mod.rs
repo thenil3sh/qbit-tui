@@ -1,3 +1,5 @@
+//! Asynchronous XDG cache storage for tracker responses.
+
 mod error;
 mod store;
 mod r#type;

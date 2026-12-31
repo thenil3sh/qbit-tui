@@ -1,10 +1,17 @@
+//! Torrent metadata parsing, layouts, piece picking, verification, state, and disk commits.
+
 pub(crate) mod commit;
 mod error;
+/// Bencoded `info` dictionary types, `InfoHash`, and `FileLayout`.
 pub mod info;
+/// `.torrent` file metadata parser and tracker URL extraction.
 pub mod metadata;
+/// Rarest-first and endgame piece selection.
 pub mod picker;
 mod state;
+/// Multi-file block read and staging finalization helpers.
 pub mod storage;
+/// Full-torrent on-disk SHA-1 piece verification.
 pub mod verify;
 
 pub use commit::{

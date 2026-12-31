@@ -67,18 +67,23 @@ where
     deserializer.deserialize_any(UrlListVisitor)
 }
 
+/// Parsed `.torrent` metainfo file (BEP-3 / BEP-12 / BEP-19).
 #[derive(Debug, Deserialize)]
 pub struct Metadata {
+    /// Primary tracker announce URL, if present.
     #[serde(default, deserialize_with = "some_from_value")]
     pub announce: Option<String>,
+    /// Tiered backup tracker announce URLs (`announce-list`).
     #[serde(rename = "announce-list", default)]
     pub announce_list: Vec<Vec<String>>,
+    /// Client/tool identifier recorded in `created by`.
     #[serde(
         rename = "created by",
         default,
         deserialize_with = "some_from_value"
     )]
     pub created_by: Option<String>,
+    /// Unix timestamp recorded in `creation date`.
     #[serde(
         rename = "creation date",
         default,
@@ -86,14 +91,17 @@ pub struct Metadata {
     )]
     pub creation_date: Option<u64>,
 
+    /// Parsed `info` dictionary.
     pub info: Info,
 
+    /// SHA-1 digest of the exact bencoded `info` dictionary bytes.
     #[serde(skip_deserializing, default)]
     pub info_hash: InfoHash,
 
     #[serde(skip_deserializing, default)]
     info_byte: RawInfo,
 
+    /// Optional web-seed URLs (`url-list`).
     #[serde(
         rename = "url-list",
         default,
@@ -199,6 +207,7 @@ impl Metadata {
         })
     }
 
+    /// Returns the raw bencoded bytes of the `info` dictionary.
     #[must_use]
     pub fn info_byte(&self) -> &[u8] {
         self.info_byte.as_ref()
@@ -383,6 +392,7 @@ impl Debug for Info {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -393,7 +403,7 @@ mod tests {
         assert_eq!(meta.announce.as_deref(), Some("http://127.0.0.1/a"));
         assert!(meta.created_by.is_none());
         assert!(meta.creation_date.is_none());
-        assert!(meta.url_list.is_empty());
+        assert_eq!(meta.url_list, Vec::<String>::new());
         assert_eq!(meta.tracker_urls(), vec!["http://127.0.0.1/a"]);
     }
 

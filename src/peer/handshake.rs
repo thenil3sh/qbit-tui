@@ -7,6 +7,7 @@ use crate::{
 
 const PROTOCOL_HEADER: &[u8; 19] = b"BitTorrent protocol";
 
+/// Fixed 68-byte BEP-3 `BitTorrent` peer handshake packet.
 #[derive(Clone, Copy, Debug)]
 pub struct Handshake([u8; 68]);
 
@@ -116,6 +117,7 @@ impl AsMut<[u8; 68]> for Handshake {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

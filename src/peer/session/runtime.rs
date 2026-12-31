@@ -193,7 +193,9 @@ impl Session {
         }
     }
 
-    async fn reconcile_lagged_commits(&mut self) -> session::Result<()> {
+    pub(crate) async fn reconcile_lagged_commits(
+        &mut self,
+    ) -> session::Result<()> {
         let should_cancel = self.current_piece.as_ref().is_some_and(|piece| {
             self.state
                 .lock()

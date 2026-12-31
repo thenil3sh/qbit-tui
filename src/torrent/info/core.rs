@@ -21,9 +21,12 @@ pub struct Info {
     pub(crate) file_mode: FileMode,
 }
 
+/// Single file entry within a multi-file torrent `info` dictionary.
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct InfoFile {
+    /// File length in bytes.
     pub length: u64,
+    /// Relative path components from the torrent root directory.
     pub path: Vec<String>,
 }
 
@@ -40,6 +43,7 @@ impl Info {
     }
 }
 
+/// Exact raw bencoded bytes of the torrent `info` dictionary (used for `InfoHash`).
 #[derive(Default, Deserialize)]
 pub struct RawInfo(pub Vec<u8>);
 

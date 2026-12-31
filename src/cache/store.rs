@@ -14,6 +14,7 @@ use crate::{
     torrent::InfoHash,
 };
 
+/// Persistent XDG cache entry backed by `tokio::fs`.
 #[derive(Debug, Clone)]
 pub struct Cache {
     r#type: CacheType,
@@ -43,11 +44,13 @@ impl Cache {
         Ok(cache)
     }
 
+    /// Returns the torrent [`InfoHash`] associated with this cache entry.
     #[must_use]
     pub const fn info_hash(&self) -> InfoHash {
         self.info_hash
     }
 
+    /// Returns the on-disk path of this cache entry.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -154,6 +157,7 @@ impl Cache {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use std::env;
 

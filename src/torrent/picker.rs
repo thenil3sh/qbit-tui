@@ -117,6 +117,7 @@ impl PiecePicker {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::torrent::{
@@ -129,7 +130,11 @@ mod tests {
         let info = Info {
             name: "test".to_string(),
             piece_length: 16384,
-            pieces: ByteBuf::from(vec![0u8; num_pieces as usize * 20]),
+            pieces: ByteBuf::from(vec![
+                0u8;
+                usize::try_from(num_pieces).unwrap()
+                    * 20
+            ]),
             file_mode: FileMode::Single {
                 length: u64::from(num_pieces) * 16384,
             },
@@ -158,8 +163,8 @@ mod tests {
         picker.on_peer_bitfield(&peer_b);
 
         // Piece 3 has availability 1; pieces 1 and 2 have availability 2.
-        let (picked, endgame) = picker.pick_next(&peer_a, &state).unwrap();
-        assert_eq!(picked, 3);
+        let (choice, endgame) = picker.pick_next(&peer_a, &state).unwrap();
+        assert_eq!(choice, 3);
         assert!(!endgame);
 
         // On disconnect, availability decrements properly.
@@ -179,8 +184,8 @@ mod tests {
         peer.update(1).unwrap();
         picker.on_peer_bitfield(&peer);
 
-        let (picked, endgame) = picker.pick_next(&peer, &state).unwrap();
-        assert_eq!(picked, 1);
+        let (choice, endgame) = picker.pick_next(&peer, &state).unwrap();
+        assert_eq!(choice, 1);
         assert!(endgame);
     }
 }

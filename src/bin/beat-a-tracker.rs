@@ -1,3 +1,5 @@
+//! CLI harness for querying a torrent's HTTP tracker and decoding the response.
+
 use qbit::{torrent::Metadata, tracker};
 
 #[tokio::main]

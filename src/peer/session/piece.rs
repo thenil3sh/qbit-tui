@@ -222,7 +222,7 @@ impl Piece {
 
 impl Session {
     /// Forwards downloaded piece to committer, clearing `self.current_piece`
-    /// and marking the piece as pending commit in [`State`] so it cannot be
+    /// and marking the piece as pending commit in [`torrent::State`] so it cannot be
     /// re-requested while disk writes are in flight.
     pub(crate) async fn handle_completed_piece(
         &mut self,
@@ -276,6 +276,7 @@ impl Block {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

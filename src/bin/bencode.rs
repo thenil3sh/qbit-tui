@@ -1,3 +1,5 @@
+//! CLI harness for parsing and pretty-printing a `.torrent` file.
+
 use qbit::torrent::Metadata;
 
 fn main() -> anyhow::Result<()> {

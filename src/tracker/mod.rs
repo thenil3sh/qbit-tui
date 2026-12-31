@@ -23,21 +23,29 @@ async fn shared_http_client() -> Result<&'static reqwest::Client> {
         .await
 }
 
+/// Tracker error types.
 pub mod error;
+/// Bencoded tracker response decoding (BEP-3 / BEP-23).
 pub mod response;
+/// BEP-15 UDP tracker announce client.
 pub mod udp;
 
 pub use error::{Error, Result};
 pub use response::Response;
 
+/// Lifecycle event reported to a tracker during an announce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackerEvent {
+    /// Initial announce when starting a download/seed session.
     Started,
+    /// Download transitioned to 100% completion.
     Completed,
+    /// Graceful shutdown or pause announcement.
     Stopped,
 }
 
 impl TrackerEvent {
+    /// Returns the wire query string representation of this event.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -48,15 +56,24 @@ impl TrackerEvent {
     }
 }
 
+/// Parameters sent in HTTP/HTTPS and UDP tracker announce requests.
 #[derive(Debug, Clone)]
 pub struct AnnounceParams {
+    /// Target torrent info-hash.
     pub info_hash: InfoHash,
+    /// Local client 20-byte peer ID.
     pub peer_id: Id,
+    /// Local listening TCP port.
     pub port: u16,
+    /// Cumulative bytes uploaded in this session.
     pub uploaded: u64,
+    /// Cumulative bytes downloaded in this session.
     pub downloaded: u64,
+    /// Estimated bytes remaining to complete the torrent.
     pub left: u64,
+    /// Optional lifecycle event (`started`, `completed`, `stopped`).
     pub event: Option<TrackerEvent>,
+    /// Desired peer count requested from the tracker.
     pub numwant: u32,
 }
 
@@ -237,6 +254,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod test {
     use std::net::SocketAddr;
 

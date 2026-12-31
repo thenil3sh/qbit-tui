@@ -12,8 +12,11 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 mod actor;
+/// Engine runtime configuration.
 pub mod config;
+/// Engine-level error types.
 pub mod error;
+/// Live telemetry snapshot models.
 pub mod snapshot;
 
 pub use config::EngineConfig;
@@ -66,16 +69,19 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
+    /// Returns the TCP listen port bound by the engine.
     #[must_use]
     pub const fn listen_port(&self) -> u16 {
         self.listen_port
     }
 
+    /// Subscribes to live [`ClientSnapshot`] updates via a `watch` channel.
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<ClientSnapshot> {
         self.snapshot_rx.clone()
     }
 
+    /// Returns a cloned copy of the most recent [`ClientSnapshot`].
     #[must_use]
     pub fn snapshot(&self) -> ClientSnapshot {
         self.snapshot_rx.borrow().clone()
@@ -163,6 +169,7 @@ impl EngineHandle {
     }
 }
 
+/// Top-level `BitTorrent` multi-torrent engine entrypoint.
 pub struct Engine;
 
 impl Engine {
@@ -448,6 +455,7 @@ impl EngineRuntime {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use std::{env, time::Duration};
 
@@ -470,7 +478,8 @@ mod tests {
         data: &[u8],
     ) -> Vec<u8> {
         let mut pieces = Vec::new();
-        for chunk in data.chunks(piece_len as usize) {
+        let chunk_size = usize::try_from(piece_len).unwrap();
+        for chunk in data.chunks(chunk_size) {
             pieces.extend_from_slice(&Sha1::digest(chunk));
         }
 
@@ -482,7 +491,7 @@ mod tests {
             format!("4:name{}:{}", name.len(), name).as_bytes(),
         );
         info.extend_from_slice(
-            format!("12:piece lengthi{}e", piece_len).as_bytes(),
+            format!("12:piece lengthi{piece_len}e").as_bytes(),
         );
         info.extend_from_slice(format!("6:pieces{}:", pieces.len()).as_bytes());
         info.extend_from_slice(&pieces);
@@ -507,8 +516,9 @@ mod tests {
         let seeder_out = TempDir::new().unwrap();
         let leecher_out = TempDir::new().unwrap();
 
-        let payload: Vec<u8> =
-            (0..40_000u32).map(|i| ((i * 13) % 251) as u8).collect();
+        let payload: Vec<u8> = (0..40_000u32)
+            .map(|i| u8::try_from((i * 13) % 251).unwrap())
+            .collect();
         let filename = "engine_test.bin";
 
         // Write file onto seeder's output_dir before starting seeder engine
@@ -664,8 +674,9 @@ mod tests {
         let seeder_out = TempDir::new().unwrap();
         let leecher_out = TempDir::new().unwrap();
 
-        let payload: Vec<u8> =
-            (0..16_384u32).map(|i| ((i * 3) % 251) as u8).collect();
+        let payload: Vec<u8> = (0..16_384u32)
+            .map(|i| u8::try_from((i * 3) % 251).unwrap())
+            .collect();
         let filename = "dial_recovery.bin";
         fs::write(seeder_out.path().join(filename), &payload)
             .await

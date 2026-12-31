@@ -12,6 +12,7 @@ use crate::{
     torrent::{self, InfoHash, Metadata, info::NormalisedInfo},
 };
 
+/// Persistent per-torrent piece completion bitfield and in-flight tracking.
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct State {
     downloaded: usize,
@@ -25,6 +26,7 @@ pub struct State {
 }
 
 impl State {
+    /// Creates an empty [`State`] with zero pieces.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -186,6 +188,7 @@ impl State {
         self.in_flight.insert(piece);
     }
 
+    /// Returns `true` if `piece` is currently reserved in flight by a session.
     #[must_use]
     pub fn is_in_flight(&self, piece: u32) -> bool {
         self.in_flight.contains(&piece)
@@ -200,6 +203,7 @@ impl State {
         self.pending_commit.remove(&piece);
     }
 
+    /// Returns `true` if `piece` is verified and queued for disk commit.
     #[must_use]
     pub fn is_pending_commit(&self, piece: u32) -> bool {
         self.pending_commit.contains(&piece)
@@ -241,6 +245,7 @@ impl State {
         self.pending_commit.clear();
     }
 
+    /// Returns `true` if piece `index` is verified and completed.
     #[must_use]
     pub fn have_piece(&self, index: u32) -> bool {
         usize::try_from(index)
@@ -249,16 +254,19 @@ impl State {
             .unwrap_or(false)
     }
 
+    /// Returns total piece count for the torrent.
     #[must_use]
     pub const fn num_pieces(&self) -> u32 {
         self.num_pieces
     }
 
+    /// Returns the number of completed pieces.
     #[must_use]
     pub const fn completed_pieces(&self) -> usize {
         self.downloaded
     }
 
+    /// Returns `true` if every piece in the torrent is completed.
     #[must_use]
     pub fn is_complete(&self) -> bool {
         usize::try_from(self.num_pieces).is_ok_and(|expected| {
@@ -266,11 +274,13 @@ impl State {
         })
     }
 
+    /// Returns the torrent [`InfoHash`].
     #[must_use]
     pub const fn info_hash(&self) -> InfoHash {
         self.info_hash
     }
 
+    /// Returns a shared reference to the completion [`Bitfield`].
     #[must_use]
     pub const fn bitfield(&self) -> &Bitfield {
         &self.bit_field
@@ -328,6 +338,7 @@ impl TryFrom<&[u8]> for State {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use std::{collections::HashSet, env, future::Future};
 
@@ -540,7 +551,7 @@ mod tests {
             state.mark_piece_complete(2).unwrap();
         }
 
-        assert!(state.downloaded <= state.num_pieces as usize);
+        assert!(state.downloaded <= usize::try_from(state.num_pieces).unwrap());
         assert_eq!(state.completed_pieces(), 1);
     }
 

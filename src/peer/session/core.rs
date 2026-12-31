@@ -25,6 +25,7 @@ pub struct UploadRequest {
     pub length: u32,
 }
 
+/// Choking policy for a [`Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChokingMode {
     /// Standalone mode: unchokes peers immediately when they send `Interested`.
@@ -35,20 +36,29 @@ pub enum ChokingMode {
 
 /// Shared torrent resources passed to a [`Session`].
 pub struct SessionContext {
+    /// Validated torrent info dictionary.
     pub torrent_info: Arc<NormalisedInfo>,
+    /// Precomputed output/staging file layout.
     pub file_layout: Arc<FileLayout>,
+    /// Shared piece-completion and in-flight state.
     pub state: Arc<Mutex<torrent::State>>,
+    /// Channel to queue verified pieces for disk commit.
     pub commit_tx: mpsc::Sender<CommitJob>,
+    /// Broadcast receiver for piece commit notifications.
     pub commit_rx: broadcast::Receiver<commit::Event>,
 }
 
 /// Swarm coordinator handles wired into a managed [`Session`].
 pub struct CoordinatorHandles {
+    /// Shared rarest-first piece picker.
     pub picker: Arc<Mutex<PiecePicker>>,
+    /// Lock-free metrics shared with the choking coordinator and snapshots.
     pub metrics: Arc<PeerMetrics>,
+    /// Command receiver driven by `ChokeCoordinator`.
     pub cmd_rx: mpsc::Receiver<SessionCommand>,
 }
 
+/// Asynchronous peer wire session managing BEP-3 download and upload state.
 pub struct Session {
     pub(crate) commit_tx: mpsc::Sender<CommitJob>,
     pub(crate) commit_rx: broadcast::Receiver<commit::Event>,

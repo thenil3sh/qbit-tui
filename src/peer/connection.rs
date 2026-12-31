@@ -21,6 +21,7 @@ pub const MAX_FRAME_LEN: u32 = 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
 const INITIAL_READ_BUF_CAP: usize = 32 * 1024;
 
+/// Cancel-safe framed TCP connection to a single [`Peer`].
 #[derive(Debug)]
 pub struct Connection {
     pub(crate) peer: Peer,
@@ -227,6 +228,7 @@ impl Connection {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use bytes::Bytes;
     use std::net::Ipv4Addr;
@@ -281,12 +283,17 @@ mod tests {
         let mut conn = Connection::connect(peer).await.unwrap();
 
         // Start read_message inside select!, then cancel it after 30ms once partial bytes arrived
+        let mut completed_early = false;
         tokio::select! {
-            res = conn.read_message() => {
-                panic!("unexpected completion before second half sent: {res:?}");
+            _res = conn.read_message() => {
+                completed_early = true;
             }
             () = tokio::time::sleep(Duration::from_millis(30)) => {}
         }
+        assert!(
+            !completed_early,
+            "read_message completed before second half was sent"
+        );
 
         let _ = notify_tx.send(());
         let decoded = conn.read_message().await.unwrap();

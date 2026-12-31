@@ -1,3 +1,5 @@
+//! CLI smoke binary verifying CBOR round-trip serialization of [`qbit::torrent::State`].
+
 use ciborium::into_writer;
 use qbit::torrent::State;
 use tokio::fs;

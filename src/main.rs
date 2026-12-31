@@ -1,3 +1,5 @@
+//! `qbit` — Terminal UI and headless `BitTorrent` client binary.
+
 mod ui;
 
 use std::time::Duration;

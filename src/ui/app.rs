@@ -263,6 +263,7 @@ impl App {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use crossterm::event::{KeyEventKind, KeyModifiers};
     use qbit::engine::{FileSnapshot, PieceVisualState};
@@ -289,19 +290,47 @@ mod tests {
         out
     }
 
-    #[test]
-    fn input_routing_respects_modals_tabs_and_release_events() {
-        let mut app = App::default();
+    fn sample_torrent(name: &str, byte: u8) -> TorrentSnapshot {
+        TorrentSnapshot {
+            info_hash: InfoHash::from([byte; 20]),
+            name: name.to_string(),
+            total_length: 100 * 1024 * 1024,
+            num_pieces: 4,
+            completed_pieces: 2,
+            downloaded_bytes: 50 * 1024 * 1024,
+            uploaded_bytes: 10 * 1024 * 1024,
+            down_rate_bps: 2 * 1024 * 1024,
+            up_rate_bps: 512 * 1024,
+            status: TorrentStatus::Downloading,
+            piece_states: vec![
+                PieceVisualState::Complete,
+                PieceVisualState::Complete,
+                PieceVisualState::InFlight,
+                PieceVisualState::Missing,
+            ],
+            files: vec![FileSnapshot {
+                path: PathBuf::from(format!("/dl/{name}")),
+                length: 100 * 1024 * 1024,
+            }]
+            .into(),
+            peers: Vec::new(),
+        }
+    }
 
-        // Key release must be ignored
+    #[test]
+    fn key_release_events_are_ignored() {
+        let mut app = App::default();
         app.handle_key(&KeyEvent::new_with_kind(
             KeyCode::Char('q'),
             KeyModifiers::empty(),
             KeyEventKind::Release,
         ));
         assert!(!app.should_quit);
+    }
 
-        // Open add modal and type 'q' -> must NOT quit
+    #[test]
+    fn add_modal_captures_typing_without_quitting() {
+        let mut app = App::default();
         app.handle_key(&press(KeyCode::Char('a')));
         assert!(app.add_modal.is_some());
         app.handle_key(&press(KeyCode::Char('q')));
@@ -310,44 +339,74 @@ mod tests {
 
         app.handle_key(&press(KeyCode::Esc));
         assert!(app.add_modal.is_none());
+    }
 
-        // Help modal toggle
+    #[test]
+    fn add_modal_preserves_input_on_error_and_ctrl_c_still_quits() {
+        let mut app = App::default();
+        app.handle_key(&press(KeyCode::Char('a')));
+        app.handle_key(&press(KeyCode::Char('x')));
+        app.handle_key(&press(KeyCode::Enter));
+        assert_eq!(app.add_modal.as_ref().unwrap().input, "x");
+
+        app.set_add_error("not found".to_string());
+        assert_eq!(
+            app.add_modal.as_ref().unwrap().error.as_deref(),
+            Some("not found")
+        );
+        app.close_add_modal();
+        assert!(app.add_modal.is_none());
+
+        app.handle_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn help_modal_toggles_and_tab_cycles_details() {
+        let mut app = App::default();
         app.handle_key(&press(KeyCode::Char('h')));
         assert!(app.show_help);
         app.handle_key(&press(KeyCode::Esc));
         assert!(!app.show_help);
 
-        // Tab cycling
         assert_eq!(app.active_tab, DetailTab::Overview);
         app.handle_key(&press(KeyCode::Tab));
         assert_eq!(app.active_tab, DetailTab::Peers);
         app.handle_key(&press(KeyCode::Tab));
         assert_eq!(app.active_tab, DetailTab::Logs);
 
-        // Quit when no modal is focused
         app.handle_key(&press(KeyCode::Char('q')));
         assert!(app.should_quit);
+    }
 
-        // Ctrl+C quits even if a modal is open
-        let mut app2 = App::default();
-        app2.handle_key(&press(KeyCode::Char('a')));
-        app2.handle_key(&press(KeyCode::Char('x')));
-        app2.handle_key(&press(KeyCode::Enter));
-        assert_eq!(app2.add_modal.as_ref().unwrap().input, "x");
-        app2.set_add_error("not found".to_string());
-        assert_eq!(app2.add_modal.as_ref().unwrap().input, "x");
-        assert_eq!(
-            app2.add_modal.as_ref().unwrap().error.as_deref(),
-            Some("not found")
-        );
-        app2.close_add_modal();
-        assert!(app2.add_modal.is_none());
+    #[test]
+    fn table_state_tracks_torrent_selection_and_scrolls_list() {
+        let mut app = App::default();
+        let torrents = (0..10u8)
+            .map(|i| sample_torrent(&format!("torrent-{i}.iso"), i))
+            .collect();
+        app.update_snapshot(ClientSnapshot {
+            listen_port: 6881,
+            total_down_bps: 0,
+            total_up_bps: 0,
+            torrents,
+        });
+        assert_eq!(app.table_state.selected(), Some(0));
 
-        app2.handle_key(&KeyEvent::new(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL,
-        ));
-        assert!(app2.should_quit);
+        for _ in 0..8 {
+            app.handle_key(&press(KeyCode::Down));
+        }
+        assert_eq!(app.selected_torrent, 8);
+        assert_eq!(app.table_state.selected(), Some(8));
+
+        // Render into a short viewport (height 14 -> ~4 torrent rows) so TableState scrolls offset.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 14));
+        app.render(buf.area, &mut buf);
+        let text = buffer_text(&buf);
+        assert!(text.contains("torrent-8.iso"));
     }
 
     #[test]
@@ -363,30 +422,7 @@ mod tests {
             listen_port: 6881,
             total_down_bps: 2 * 1024 * 1024,
             total_up_bps: 512 * 1024,
-            torrents: vec![TorrentSnapshot {
-                info_hash: InfoHash::from([0xAB; 20]),
-                name: "debian-13.iso".to_string(),
-                total_length: 100 * 1024 * 1024,
-                num_pieces: 4,
-                completed_pieces: 2,
-                downloaded_bytes: 50 * 1024 * 1024,
-                uploaded_bytes: 10 * 1024 * 1024,
-                down_rate_bps: 2 * 1024 * 1024,
-                up_rate_bps: 512 * 1024,
-                status: TorrentStatus::Downloading,
-                piece_states: vec![
-                    PieceVisualState::Complete,
-                    PieceVisualState::Complete,
-                    PieceVisualState::InFlight,
-                    PieceVisualState::Missing,
-                ],
-                files: vec![FileSnapshot {
-                    path: PathBuf::from("/dl/debian-13.iso"),
-                    length: 100 * 1024 * 1024,
-                }]
-                .into(),
-                peers: Vec::new(),
-            }],
+            torrents: vec![sample_torrent("debian-13.iso", 0xAB)],
         });
 
         let mut buf = Buffer::empty(Rect::new(0, 0, 100, 26));

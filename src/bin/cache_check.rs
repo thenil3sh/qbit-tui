@@ -1,3 +1,5 @@
+//! CLI harness exercising cached tracker fetches and broadcast channels.
+
 use std::time::Duration;
 
 use qbit::{torrent::Metadata, tracker::load_cache_or_fetch_tracker};

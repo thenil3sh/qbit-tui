@@ -11,7 +11,9 @@ use crate::{
 /// Summary produced by [`verify_on_disk`] and [`verify_pieces_on_disk`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifySummary {
+    /// Total number of pieces in the torrent.
     pub total_pieces: u32,
+    /// Number of pieces whose on-disk SHA-1 digest matched.
     pub verified_pieces: u32,
 }
 
@@ -99,6 +101,7 @@ pub async fn verify_on_disk(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use serde_bytes::ByteBuf;
     use tempfile::TempDir;
@@ -116,14 +119,14 @@ mod tests {
         let piece0 = vec![0xAA; 16];
         let piece1 = vec![0xBB; 8];
 
-        let mut pieces = Vec::new();
-        pieces.extend_from_slice(&Sha1::digest(&piece0));
-        pieces.extend_from_slice(&Sha1::digest(&piece1));
+        let mut piece_hashes = Vec::new();
+        piece_hashes.extend_from_slice(&Sha1::digest(&piece0));
+        piece_hashes.extend_from_slice(&Sha1::digest(&piece1));
 
         let info = Info {
             name: "verify_pack".to_string(),
             piece_length: 16,
-            pieces: ByteBuf::from(pieces),
+            pieces: ByteBuf::from(piece_hashes),
             file_mode: FileMode::Multiple {
                 files: vec![
                     InfoFile {
