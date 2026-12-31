@@ -12,7 +12,7 @@ mod message;
 /// Peer wire session state machine and event loop.
 pub mod session;
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
 pub use bitfield::Bitfield;
 pub use choking::PeerWireFlags;
@@ -30,8 +30,8 @@ use crate::peer::id::Id;
 /// Remote `BitTorrent` peer endpoint and optional 20-byte peer ID.
 #[derive(Copy, Clone, Deserialize, Debug, PartialEq, Eq, Hash)]
 pub struct Peer {
-    /// IPv4 address of the peer.
-    pub ip: Ipv4Addr,
+    /// IPv4 or IPv6 address of the peer.
+    pub ip: IpAddr,
     /// TCP port of the peer.
     pub port: u16,
 
@@ -41,16 +41,30 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// Creates a new [`Peer`] without a known peer ID.
+    /// Creates a new [`Peer`] from an IPv4 or IPv6 address without a known peer ID.
     #[must_use]
-    pub const fn new(ip: Ipv4Addr, port: u16) -> Self {
-        Self { ip, port, id: None }
+    pub fn new(ip: impl Into<IpAddr>, port: u16) -> Self {
+        Self {
+            ip: ip.into(),
+            port,
+            id: None,
+        }
+    }
+
+    /// Creates a new [`Peer`] from a [`SocketAddr`] without a known peer ID.
+    #[must_use]
+    pub const fn from_socket_addr(addr: SocketAddr) -> Self {
+        Self {
+            ip: addr.ip(),
+            port: addr.port(),
+            id: None,
+        }
     }
 
     /// Returns the peer's [`SocketAddr`].
     #[must_use]
     pub const fn socket_addr(&self) -> SocketAddr {
-        SocketAddr::new(std::net::IpAddr::V4(self.ip), self.port)
+        SocketAddr::new(self.ip, self.port)
     }
 
     /// Connects to this peer over TCP.

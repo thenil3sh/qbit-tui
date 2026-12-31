@@ -1,7 +1,4 @@
-use std::{
-    net::{IpAddr::V4, SocketAddr},
-    time::Duration,
-};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::{
@@ -35,8 +32,7 @@ impl Connection {
     /// # Errors
     /// Returns [`io::Error`] if the TCP connection fails.
     pub async fn connect(peer: Peer) -> io::Result<Self> {
-        let socket_addr = SocketAddr::new(V4(peer.ip), peer.port);
-        let stream = TcpStream::connect(socket_addr).await?;
+        let stream = TcpStream::connect(peer.socket_addr()).await?;
         let _ = stream.set_nodelay(true);
 
         Ok(Self {
@@ -231,7 +227,7 @@ impl Connection {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use bytes::Bytes;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -346,6 +342,33 @@ mod tests {
         assert_eq!(
             conn.peer.id.map(|id| *id.as_bytes()),
             Some(*b"-PEER01-abcdefghijkl")
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connects_and_handshakes_over_ipv6_loopback() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let addr = listener.local_addr().unwrap();
+        let hash = InfoHash::from([0xCD; 20]);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 68];
+            sock.read_exact(&mut buf).await.unwrap();
+            let mut reply = *Handshake::new(&hash).bytes();
+            reply[48..68].copy_from_slice(b"-PEER06-abcdefghijkl");
+            sock.write_all(&reply).await.unwrap();
+        });
+
+        let peer = Peer::new(Ipv6Addr::LOCALHOST, addr.port());
+        let mut conn = Connection::connect(peer).await.unwrap();
+        conn.handshake(Handshake::new(&hash)).await.unwrap();
+        assert_eq!(
+            conn.peer.id.map(|id| *id.as_bytes()),
+            Some(*b"-PEER06-abcdefghijkl")
         );
         server.await.unwrap();
     }
