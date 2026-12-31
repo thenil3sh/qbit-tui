@@ -277,7 +277,7 @@ impl TorrentActor {
                         max_peers: self.config.max_peers,
                         own_peer_id: self.peer_id,
                     };
-                    if self.swarm.attach_connection(conn, ctx) {
+                    if self.swarm.attach_inbound(conn, ctx) {
                         self.snapshot_dirty = true;
                     }
                 }
@@ -858,5 +858,53 @@ mod tests {
             .await;
         assert_eq!(rx.borrow().status, TorrentStatus::Completed);
         assert!(actor.announced_completed);
+    }
+
+    #[tokio::test]
+    async fn swarm_stop_does_not_penalize_active_outbound_peers_with_cooldown()
+    {
+        let out_dir = TempDir::new().unwrap();
+        let (mut actor, _tx, _rx) = make_test_actor(out_dir.path(), 2, true);
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let _accept_task = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let peer = Peer::from_socket_addr(peer_addr);
+        let conn = Connection::connect(peer).await.unwrap();
+
+        let ctx = SwarmSessionContext {
+            info: &actor.info,
+            layout: &actor.layout,
+            state: &actor.state,
+            picker: &actor.picker,
+            max_peers: actor.config.max_peers,
+            own_peer_id: actor.peer_id,
+        };
+        actor.swarm.start(ctx);
+        actor.swarm.peers_mut_for_test().enqueue_unique(vec![peer]);
+        assert_eq!(
+            actor.swarm.peers_mut_for_test().pop_dialable(2, 2),
+            Some(peer)
+        );
+        assert!(
+            actor
+                .swarm
+                .handle_dial_outcome(swarm::DialOutcome::Connected(conn), ctx,)
+        );
+        assert!(actor.swarm.has_active_peers());
+
+        // Stopping swarm (e.g. Pause) must not insert the peer into cooldowns.
+        assert!(actor.swarm.stop().await);
+        actor.swarm.peers_mut_for_test().enqueue_unique(vec![peer]);
+        assert_eq!(
+            actor.swarm.peers_mut_for_test().pop_dialable(2, 2),
+            Some(peer)
+        );
+        actor.swarm.abort_dials().await;
     }
 }

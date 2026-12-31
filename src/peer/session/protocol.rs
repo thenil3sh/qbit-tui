@@ -195,6 +195,7 @@ impl Session {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove_in_flight(piece.index());
+            let _ = self.piece_released_tx.send(());
         }
         self.current_piece_endgame = false;
         Some(piece)

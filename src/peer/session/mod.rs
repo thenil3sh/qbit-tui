@@ -30,11 +30,15 @@ mod tests {
         time::timeout,
     };
 
-    use super::Session;
+    use super::{CoordinatorHandles, Session, SessionContext};
     use crate::{
-        peer::{Connection, Handshake, Message, Peer, SessionError},
+        peer::{
+            Connection, Handshake, Message, Peer, SessionError,
+            choking::ChokeCoordinator,
+        },
         torrent::{
-            CommitEvent, Committer, FileLayout, Info, InfoHash, State,
+            CommitEvent, Committer, FileLayout, Info, InfoHash, PiecePicker,
+            State,
             info::{FileMode, InfoFile, NormalisedInfo},
         },
     };
@@ -389,5 +393,162 @@ mod tests {
         session.reconcile_lagged_commits().await.unwrap();
         assert!(session.current_piece.is_none());
         server.abort();
+    }
+
+    struct TestSwarmFixture {
+        info: Arc<NormalisedInfo>,
+        layout: Arc<FileLayout>,
+        state: Arc<Mutex<State>>,
+        picker: Arc<Mutex<PiecePicker>>,
+        commit_tx: tokio::sync::mpsc::Sender<crate::torrent::CommitJob>,
+        btx: tokio::sync::broadcast::Sender<CommitEvent>,
+        piece_released_tx: tokio::sync::watch::Sender<()>,
+        choker: ChokeCoordinator,
+    }
+
+    impl TestSwarmFixture {
+        fn new(out_dir: &std::path::Path, hash_byte: u8) -> Self {
+            let raw_info = Info {
+                name: "wakeup.bin".to_string(),
+                piece_length: 16_384,
+                pieces: ByteBuf::from(vec![0u8; 20]),
+                file_mode: FileMode::Single { length: 16_384 },
+            };
+            let hash = InfoHash::from([hash_byte; 20]);
+            let info =
+                NormalisedInfo::try_new(&raw_info, hash).unwrap().atomic();
+            let layout = FileLayout::build(out_dir, &info).unwrap().atomic();
+            let state =
+                Arc::new(Mutex::new(State::try_from(info.as_ref()).unwrap()));
+            let picker =
+                Arc::new(Mutex::new(PiecePicker::new(info.num_pieces())));
+            let (commit_tx, _) = tokio::sync::mpsc::channel(4);
+            let (btx, _) = tokio::sync::broadcast::channel(4);
+            let (piece_released_tx, _) = tokio::sync::watch::channel(());
+            Self {
+                info,
+                layout,
+                state,
+                picker,
+                commit_tx,
+                btx,
+                piece_released_tx,
+                choker: ChokeCoordinator::new(2),
+            }
+        }
+
+        fn make_session(&mut self, conn: Connection) -> Session {
+            let addr = conn.peer.socket_addr();
+            let (_, metrics, cmd_rx) = self.choker.register(addr, None);
+            Session::with_coordinator(
+                conn,
+                SessionContext {
+                    torrent_info: self.info.clone(),
+                    file_layout: self.layout.clone(),
+                    state: self.state.clone(),
+                    commit_tx: self.commit_tx.clone(),
+                    commit_rx: self.btx.subscribe(),
+                },
+                CoordinatorHandles {
+                    picker: self.picker.clone(),
+                    metrics,
+                    cmd_rx,
+                    piece_released_tx: self.piece_released_tx.clone(),
+                },
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_unchoked_session_wakes_immediately_when_in_flight_released() {
+        let out_dir = TempDir::new().unwrap();
+        let mut fx = TestSwarmFixture::new(out_dir.path(), 0x34);
+
+        // Prevent idle session from reserving piece 0 initially so it rests idle in select!.
+        fx.state.lock().unwrap().mark_pending_commit(0);
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel::<Message>();
+        let server_b = tokio::spawn(async move {
+            let (mut sock, _) = listener_b.accept().await.unwrap();
+            sock.write_all(&Message::Bitfield(vec![0x80].into()).encode())
+                .await
+                .unwrap();
+            sock.write_all(&Message::Unchoke.encode()).await.unwrap();
+            let mut peer_conn = Connection::from_stream(
+                Peer::new(Ipv4Addr::LOCALHOST, addr_b.port()),
+                sock,
+            );
+            loop {
+                let msg = peer_conn.read_message().await.unwrap();
+                if matches!(msg, Message::Request { .. }) {
+                    let _ = req_tx.send(msg);
+                    break;
+                }
+            }
+        });
+
+        let conn_b =
+            Connection::connect(Peer::new(Ipv4Addr::LOCALHOST, addr_b.port()))
+                .await
+                .unwrap();
+        let mut session_b = fx.make_session(conn_b);
+        let task_b = tokio::spawn(async move {
+            let _ = session_b
+                .run_with_timeouts(
+                    Duration::from_secs(60),
+                    Duration::from_secs(60),
+                    Duration::from_secs(60),
+                )
+                .await;
+        });
+
+        // Give session_b a moment to process Bitfield+Unchoke and settle in select! idle.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Session A holds piece 0 in_flight and then disconnects without committing.
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let server_a = tokio::spawn(async move {
+            let (sock, _) = listener_a.accept().await.unwrap();
+            drop(sock);
+        });
+        let conn_a =
+            Connection::connect(Peer::new(Ipv4Addr::LOCALHOST, addr_a.port()))
+                .await
+                .unwrap();
+        let mut session_a = fx.make_session(conn_a);
+        {
+            let mut st = fx.state.lock().unwrap();
+            st.clear_pending_commit(0);
+            st.add_in_flight(0);
+        }
+        session_a.current_piece = Some(crate::peer::Piece::new(0, 16_384));
+        let _ = session_a
+            .run_with_timeouts(
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+            .await;
+
+        // Session B must wake immediately (well under 60s keepalive) and request piece 0.
+        let req_msg = timeout(Duration::from_secs(1), req_rx)
+            .await
+            .expect("idle session did not wake up on piece release")
+            .unwrap();
+        assert_eq!(
+            req_msg,
+            Message::Request {
+                index: 0,
+                offset: 0,
+                length: 16_384,
+            }
+        );
+
+        task_b.abort();
+        server_a.abort();
+        server_b.abort();
     }
 }

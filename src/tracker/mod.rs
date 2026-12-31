@@ -25,7 +25,7 @@ async fn shared_http_client() -> Result<&'static reqwest::Client> {
 
 /// Tracker error types.
 pub mod error;
-/// Bencoded tracker response decoding (BEP-3 / BEP-23).
+/// Bencoded tracker response decoding (BEP-3 / BEP-7 / BEP-23).
 pub mod response;
 /// BEP-15 UDP tracker announce client.
 pub mod udp;

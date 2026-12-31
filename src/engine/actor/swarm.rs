@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -29,7 +29,15 @@ use crate::{
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const PEER_COOLDOWN: Duration = Duration::from_secs(60);
 const SESSION_COOLDOWN: Duration = Duration::from_secs(15);
+const HEALTHY_SESSION_THRESHOLD: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_DIALS: usize = 8;
+
+#[derive(Copy, Clone)]
+struct RegisteredSession {
+    session_id: u64,
+    addr: SocketAddr,
+    started_at: Instant,
+}
 
 pub(super) struct ActiveSessionOutcome {
     pub(super) session_id: u64,
@@ -138,19 +146,22 @@ pub(super) struct Swarm {
     peers: PeerPool,
     choker: ChokeCoordinator,
     committer: CommitterSupervisor,
+    piece_released_tx: watch::Sender<()>,
     dial_tasks: JoinSet<DialOutcome>,
     session_tasks: JoinSet<ActiveSessionOutcome>,
-    session_registry: HashMap<TaskId, (u64, SocketAddr)>,
+    session_registry: HashMap<TaskId, RegisteredSession>,
     total_downloaded_lifetime: u64,
     total_uploaded_lifetime: u64,
 }
 
 impl Swarm {
     pub(super) fn new(max_unchoked: usize) -> Self {
+        let (piece_released_tx, _) = watch::channel(());
         Self {
             peers: PeerPool::default(),
             choker: ChokeCoordinator::new(max_unchoked),
             committer: CommitterSupervisor::default(),
+            piece_released_tx,
             dial_tasks: JoinSet::new(),
             session_tasks: JoinSet::new(),
             session_registry: HashMap::new(),
@@ -192,14 +203,14 @@ impl Swarm {
         // Wait briefly for peer loops to exit gracefully before aborting remaining sockets.
         let _ = timeout(Duration::from_secs(2), async {
             while let Some(res) = self.session_tasks.join_next_with_id().await {
-                self.handle_session_exit(res);
+                self.finish_session_exit(res, None);
             }
         })
         .await;
 
         self.session_tasks.abort_all();
         while let Some(res) = self.session_tasks.join_next_with_id().await {
-            self.handle_session_exit(res);
+            self.finish_session_exit(res, None);
         }
         self.session_registry.clear();
     }
@@ -272,8 +283,9 @@ impl Swarm {
     ) -> bool {
         match outcome {
             DialOutcome::Connected(conn) => {
-                self.peers.mark_dial_connected(&conn.peer.socket_addr());
-                self.attach_connection(conn, ctx)
+                let retries =
+                    self.peers.mark_dial_connected(&conn.peer.socket_addr());
+                self.attach_with_origin(conn, Some(retries), ctx)
             }
             DialOutcome::Failed(addr) => {
                 self.peers.mark_dial_failed(&addr, PEER_COOLDOWN);
@@ -286,23 +298,39 @@ impl Swarm {
         &mut self,
         res: Result<(TaskId, ActiveSessionOutcome), JoinError>,
     ) {
+        self.finish_session_exit(res, Some(SESSION_COOLDOWN));
+    }
+
+    fn finish_session_exit(
+        &mut self,
+        res: Result<(TaskId, ActiveSessionOutcome), JoinError>,
+        cooldown: Option<Duration>,
+    ) {
         match res {
             Ok((task_id, outcome)) => {
-                self.session_registry.remove(&task_id);
+                let healthy = self
+                    .session_registry
+                    .remove(&task_id)
+                    .is_some_and(|entry| {
+                        entry.started_at.elapsed() >= HEALTHY_SESSION_THRESHOLD
+                    });
+                if healthy {
+                    self.peers.reset_outbound_retries(&outcome.addr);
+                }
                 self.unregister_session(
                     outcome.session_id,
                     outcome.addr,
-                    Some(SESSION_COOLDOWN),
+                    cooldown,
                 );
                 if let Err(err) = outcome.result {
                     debug!(peer = %outcome.addr, error = %err, "peer session ended");
                 }
             }
             Err(join_err) => {
-                if let Some((session_id, addr)) =
+                if let Some(entry) =
                     self.session_registry.remove(&join_err.id())
                 {
-                    self.unregister_session(session_id, addr, None);
+                    self.unregister_session(entry.session_id, entry.addr, None);
                 }
             }
         }
@@ -345,9 +373,18 @@ impl Swarm {
         true
     }
 
-    pub(super) fn attach_connection(
+    pub(super) fn attach_inbound(
         &mut self,
         conn: Connection,
+        ctx: SwarmSessionContext<'_>,
+    ) -> bool {
+        self.attach_with_origin(conn, None, ctx)
+    }
+
+    fn attach_with_origin(
+        &mut self,
+        conn: Connection,
+        outbound_retries: Option<u32>,
         ctx: SwarmSessionContext<'_>,
     ) -> bool {
         let Some(client) = self.committer.client() else {
@@ -365,7 +402,11 @@ impl Swarm {
 
         let commit_tx = client.sender();
         let commit_rx = client.subscribe();
-        self.peers.mark_inbound_active(addr);
+        if let Some(retries) = outbound_retries {
+            self.peers.mark_outbound_active(conn.peer, retries);
+        } else {
+            self.peers.mark_inbound_active(addr);
+        }
 
         let (session_id, metrics, cmd_rx) =
             self.choker.register(addr, conn.peer.id);
@@ -382,6 +423,7 @@ impl Swarm {
                 picker: ctx.picker.clone(),
                 metrics,
                 cmd_rx,
+                piece_released_tx: self.piece_released_tx.clone(),
             },
         );
 
@@ -393,8 +435,14 @@ impl Swarm {
                 result,
             }
         });
-        self.session_registry
-            .insert(abort_handle.id(), (session_id, addr));
+        self.session_registry.insert(
+            abort_handle.id(),
+            RegisteredSession {
+                session_id,
+                addr,
+                started_at: Instant::now(),
+            },
+        );
         true
     }
 
