@@ -1,18 +1,18 @@
 use std::{
-    env,
     fs::{self, File},
-    io::{self, Read, Write},
-    path::PathBuf,
+    io::{Read, Write},
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 
 use crate::{
-    cache::{self, CacheType},
+    cache::{self, CacheType, Error, Result},
     torrent::InfoHash,
 };
 
+#[derive(Debug, Clone)]
 pub struct Cache {
     r#type: cache::CacheType,
     info_hash: InfoHash,
@@ -20,97 +20,177 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn new(r#type: CacheType, info_hash: InfoHash) -> io::Result<Self> {
-        let cache_dir = Cache::directory().join("qbit-tui");
+    /// Opens or creates the cache file for `(r#type, info_hash)` under `<cache_dir>/qbit/`.
+    ///
+    /// # Errors
+    /// Returns [`Error::CacheDirMissing`] if the platform cache directory cannot be resolved,
+    /// or [`Error::Io`] if creating parent directories or opening the file fails.
+    pub fn new(r#type: CacheType, info_hash: InfoHash) -> Result<Self> {
+        let cache_dir = Self::directory()?.join("qbit");
         let path = match r#type {
             CacheType::TrackerResponse => cache_dir
                 .join("tracker-response")
                 .join(info_hash.to_hex_lower()),
         };
         let cache = Self {
-            info_hash: info_hash,
             r#type,
+            info_hash,
             path,
         };
         cache.load_or_create()?;
         Ok(cache)
     }
 
-    pub fn len(&self) -> u64 {
-        self.path.metadata().expect("Failed to get cache metadata").len()
+    #[must_use]
+    pub const fn info_hash(&self) -> InfoHash {
+        self.info_hash
     }
 
-    pub fn read(&self) -> Bytes {
-        let mut file = fs::OpenOptions::new().read(true).open(&self.path).expect("Failed to read file");
-        let mut bytes = BytesMut::with_capacity(self.len() as usize);
-        bytes.resize(self.len() as usize, 0u8);
-        file.read_exact(&mut bytes);
-
-        bytes.freeze()
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
-    fn directory() -> PathBuf {
-        if let Ok(dir) = env::var("XDG_CACHE_HOME") {
-            PathBuf::from(dir)
-        } else if let Ok(dir) = env::var("HOME") {
-            PathBuf::from(dir).join(".cache")
-        } else {
-            panic!("Variables HOME and XDG_CACHE_HOME are not set");
-        }
+    /// Returns the cached file length in bytes.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] if file metadata cannot be read.
+    pub fn len(&self) -> Result<u64> {
+        Ok(self.path.metadata()?.len())
     }
 
-    fn load_or_create(&self) -> io::Result<File> {
+    /// Reads the entire cache entry into [`Bytes`].
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] if opening or reading the file fails.
+    pub fn read(&self) -> Result<Bytes> {
+        let mut file = fs::OpenOptions::new().read(true).open(&self.path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Bytes::from(bytes))
+    }
+
+    fn directory() -> Result<PathBuf> {
+        dirs::cache_dir().ok_or(Error::CacheDirMissing)
+    }
+
+    fn load_or_create(&self) -> Result<File> {
         match self.r#type {
             CacheType::TrackerResponse => self.tracker_response(),
         }
     }
 
-    fn tracker_response(&self) -> io::Result<File> {
-        if let Some(path) = self.path.parent() {
+    fn tracker_response(&self) -> Result<File> {
+        if let Some(path) = self.path.parent()
+            && !path.as_os_str().is_empty()
+        {
             fs::create_dir_all(path)?;
         }
 
-        fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
-            .open(&self.path)
+            .truncate(false)
+            .open(&self.path)?;
+        Ok(file)
     }
 
+    /// Returns `true` if the cache file's mtime is within `seconds` of the current system time.
+    /// Returns `false` if metadata cannot be read.
+    #[must_use]
     pub fn is_fresher_than<T>(&self, seconds: T) -> bool
     where
         T: Into<u64>,
     {
-        let cache_meta = self.path.metadata().expect("Failed to fetch file MetaData");
-        let last_modified = cache_meta
-            .modified()
-            .expect("Failed to get cache last modified");
+        let Ok(cache_meta) = self.path.metadata() else {
+            return false;
+        };
+        let Ok(last_modified) = cache_meta.modified() else {
+            return false;
+        };
         let time_since_modified = SystemTime::now()
             .duration_since(last_modified)
-            .expect("Duration subtraction error")
+            .unwrap_or_default()
             .as_secs();
 
-        return time_since_modified <= seconds.into();
+        time_since_modified <= seconds.into()
     }
 
+    /// Returns `true` if the cache file is empty or unreadable.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
-        let file_length = self
-            .path
-            .metadata()
-            .expect("Failed to fetch file Metadata")
-            .len();
-        file_length == 0
+        self.len().map_or(true, |l| l == 0)
     }
 
-    pub fn update<T>(&self, data: T) -> io::Result<()>
+    /// Overwrites the cache file contents with `data`.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] if writing or flushing fails.
+    pub fn update<T>(&self, data: T) -> Result<()>
     where
         T: AsRef<[u8]>,
     {
         let mut file = fs::OpenOptions::new()
+            .create(true)
             .write(true)
             .truncate(true)
             .open(&self.path)?;
         file.write_all(data.as_ref())?;
+        file.flush()?;
         Ok(())
+    }
+
+    /// Clears the cache entry (e.g. after detecting corrupted cached bytes).
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] if truncating the file fails.
+    pub fn clear(&self) -> Result<()> {
+        self.update([])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+
+    use serial_test::serial;
+
+    use super::*;
+
+    #[test]
+    #[serial]
+    fn cache_round_trip_and_zero_padded_path() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let old = env::var_os("XDG_CACHE_HOME");
+        unsafe {
+            env::set_var("XDG_CACHE_HOME", temp.path());
+        }
+
+        let hash = InfoHash::from([0x01; 20]);
+        let cache = Cache::new(CacheType::TrackerResponse, hash).unwrap();
+        assert!(cache.is_empty());
+        assert_eq!(
+            cache.path(),
+            temp.path()
+                .join("qbit")
+                .join("tracker-response")
+                .join("01".repeat(20))
+        );
+
+        cache.update(b"hello cache").unwrap();
+        assert!(!cache.is_empty());
+        assert_eq!(cache.read().unwrap().as_ref(), b"hello cache");
+        assert!(cache.is_fresher_than(60u64));
+
+        cache.clear().unwrap();
+        assert!(cache.is_empty());
+
+        unsafe {
+            match old {
+                Some(v) => env::set_var("XDG_CACHE_HOME", v),
+                None => env::remove_var("XDG_CACHE_HOME"),
+            }
+        }
     }
 }
