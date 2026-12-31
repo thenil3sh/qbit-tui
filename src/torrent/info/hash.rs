@@ -7,6 +7,7 @@ use std::{
 
 use crate::torrent::RawInfo;
 
+/// 20-byte SHA-1 digest of a torrent's bencoded `info` dictionary.
 #[derive(Default, Deserialize, Clone, Copy, Serialize, PartialEq, Eq, Hash)]
 pub struct InfoHash {
     hash: [u8; 20],
@@ -44,6 +45,7 @@ impl Debug for InfoHash {
 }
 
 impl InfoHash {
+    /// Formats the 20-byte info-hash as uppercase percent-encoded bytes for tracker URLs.
     #[must_use]
     pub fn to_url_encoded(&self) -> String {
         let mut out = String::with_capacity(60);
@@ -53,6 +55,7 @@ impl InfoHash {
         out
     }
 
+    /// Formats the 20-byte info-hash as a 40-character lowercase hexadecimal string.
     #[must_use]
     pub fn to_hex_lower(&self) -> String {
         self.to_string()

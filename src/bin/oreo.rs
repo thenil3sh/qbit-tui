@@ -1,3 +1,6 @@
+//! Minimal scratch binary verifying bit-shift behavior.
+
 fn main() {
-    0u8 << 7;
+    let bit = 1u8 << 7;
+    println!("{bit}");
 }

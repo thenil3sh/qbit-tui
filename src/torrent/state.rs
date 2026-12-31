@@ -1,16 +1,9 @@
-use std::{
-    collections::HashSet,
-    ffi::OsString,
-    io,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::HashSet, ffi::OsString, io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tokio::{
-    fs::{self, File, create_dir_all},
+    fs::{self, File},
     io::AsyncReadExt,
-    sync::Mutex,
 };
 use tracing::warn;
 
@@ -19,8 +12,7 @@ use crate::{
     torrent::{self, InfoHash, Metadata, info::NormalisedInfo},
 };
 
-pub type AtomicState = Arc<Mutex<State>>;
-
+/// Persistent per-torrent piece completion bitfield and in-flight tracking.
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct State {
     downloaded: usize,
@@ -34,6 +26,7 @@ pub struct State {
 }
 
 impl State {
+    /// Creates an empty [`State`] with zero pieces.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -53,7 +46,9 @@ impl State {
     ///
     /// # Errors
     /// Returns [`torrent::Error`] if state construction fails.
-    pub async fn load_or_new_for_info(info: &NormalisedInfo) -> torrent::Result<Self> {
+    pub async fn load_or_new_for_info(
+        info: &NormalisedInfo,
+    ) -> torrent::Result<Self> {
         let (state, _) = Self::load_status_for_info(info).await?;
         Ok(state)
     }
@@ -62,7 +57,9 @@ impl State {
     ///
     /// # Errors
     /// Returns [`torrent::Error`] if state construction fails.
-    pub async fn load_status_for_info(info: &NormalisedInfo) -> torrent::Result<(Self, bool)> {
+    pub async fn load_status_for_info(
+        info: &NormalisedInfo,
+    ) -> torrent::Result<(Self, bool)> {
         match Self::try_load_by_hash(&info.info_hash, info.num_pieces()).await {
             Ok(state) => Ok((state, true)),
             Err(err) => {
@@ -72,12 +69,18 @@ impl State {
         }
     }
 
-    async fn try_load_by_hash(info_hash: &InfoHash, expected_pieces: u32) -> io::Result<Self> {
-        let path = Self::path(info_hash).await?;
+    async fn try_load_by_hash(
+        info_hash: &InfoHash,
+        expected_pieces: u32,
+    ) -> io::Result<Self> {
+        let path = Self::path(info_hash)?;
         let mut file = File::open(path).await?;
         let mut state = Self::from_file(&mut file).await?;
         let expected_len = usize::try_from(expected_pieces).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "piece count exceeds usize")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "piece count exceeds usize",
+            )
         })?;
         if state.info_hash != *info_hash
             || state.num_pieces != expected_pieces
@@ -90,12 +93,6 @@ impl State {
         }
         state.downloaded = state.bit_field.count_ones();
         Ok(state)
-    }
-
-    /// Consumes current `State` to give out an [`AtomicState`].
-    #[must_use]
-    pub fn atomic(self) -> AtomicState {
-        Arc::new(Mutex::new(self))
     }
 
     pub(crate) async fn from_file(file: &mut File) -> io::Result<Self> {
@@ -112,11 +109,46 @@ impl State {
     }
 
     /// Serializes state into CBOR bytes.
-    fn to_bytes(&self) -> io::Result<Vec<u8>> {
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] if CBOR serialization fails.
+    pub fn to_bytes(&self) -> io::Result<Vec<u8>> {
         let mut buffer = Vec::new();
         ciborium::ser::into_writer(self, &mut buffer)
             .map_err(|x| io::Error::new(io::ErrorKind::InvalidData, x))?;
         Ok(buffer)
+    }
+
+    /// Atomically persists serialized state bytes to `<state_dir>/qbit/<info_hash>/state.cbor`,
+    /// cleaning up the `.tmp` staging file if writing or renaming fails.
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] if directory creation, temporary file writing, or renaming fails.
+    pub async fn save_bytes(
+        info_hash: &InfoHash,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let path = Self::path(info_hash)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).await?;
+        }
+
+        let mut tmp_os = OsString::from(path.as_os_str());
+        tmp_os.push(".tmp");
+        let tmp = PathBuf::from(tmp_os);
+
+        if let Err(err) = fs::write(&tmp, bytes).await {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp, &path).await {
+            let _ = fs::remove_file(&tmp).await;
+            return Err(err);
+        }
+
+        Ok(())
     }
 
     /// Atomically persists the state to `<state_dir>/qbit/<info_hash>/state.cbor`.
@@ -124,27 +156,28 @@ impl State {
     /// # Errors
     /// Returns [`io::Error`] if serialization, temporary file writing, or renaming fails.
     pub async fn save(&self) -> io::Result<()> {
-        let path = Self::path(&self.info_hash).await?;
-        let mut tmp_os = OsString::from(path.as_os_str());
-        tmp_os.push(".tmp");
-        let tmp = PathBuf::from(tmp_os);
-
         let bytes = self.to_bytes()?;
-        fs::write(&tmp, bytes).await?;
-        fs::rename(tmp, path).await?;
-
-        Ok(())
+        Self::save_bytes(&self.info_hash, &bytes).await
     }
 
-    async fn path(info_hash: &InfoHash) -> io::Result<PathBuf> {
+    fn path(info_hash: &InfoHash) -> io::Result<PathBuf> {
         let base = dirs::state_dir()
             .or_else(dirs::data_local_dir)
             .or_else(dirs::data_dir)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "state directory not found"))?;
-        let dir = base.join("qbit").join(info_hash.to_string());
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "state directory not found",
+                )
+            })?;
+        Ok(base
+            .join("qbit")
+            .join(info_hash.to_string())
+            .join("state.cbor"))
+    }
 
-        create_dir_all(&dir).await?;
-        Ok(dir.join("state.cbor"))
+    pub(crate) fn clear_in_flight(&mut self) {
+        self.in_flight.clear();
     }
 
     pub(crate) fn remove_in_flight(&mut self, piece: u32) {
@@ -155,6 +188,7 @@ impl State {
         self.in_flight.insert(piece);
     }
 
+    /// Returns `true` if `piece` is currently reserved in flight by a session.
     #[must_use]
     pub fn is_in_flight(&self, piece: u32) -> bool {
         self.in_flight.contains(&piece)
@@ -169,6 +203,11 @@ impl State {
         self.pending_commit.remove(&piece);
     }
 
+    pub(crate) fn clear_pending_commits(&mut self) {
+        self.pending_commit.clear();
+    }
+
+    /// Returns `true` if `piece` is verified and queued for disk commit.
     #[must_use]
     pub fn is_pending_commit(&self, piece: u32) -> bool {
         self.pending_commit.contains(&piece)
@@ -179,7 +218,10 @@ impl State {
     ///
     /// # Errors
     /// Returns [`peer::bitfield::Error::IndexOutOfBound`] if `index >= self.num_pieces()`.
-    pub fn mark_piece_complete(&mut self, index: u32) -> peer::bitfield::Result<()> {
+    pub fn mark_piece_complete(
+        &mut self,
+        index: u32,
+    ) -> peer::bitfield::Result<()> {
         let was_complete = self.bit_field.update(index)?;
         self.in_flight.remove(&index);
         self.pending_commit.remove(&index);
@@ -198,6 +240,16 @@ impl State {
         self.pending_commit.clear();
     }
 
+    /// Replaces progress with a freshly verified [`Bitfield`], clearing all
+    /// in-flight and pending-commit reservations.
+    pub fn apply_verified_bitfield(&mut self, bitfield: Bitfield) {
+        self.downloaded = bitfield.count_ones();
+        self.bit_field = bitfield;
+        self.in_flight.clear();
+        self.pending_commit.clear();
+    }
+
+    /// Returns `true` if piece `index` is verified and completed.
     #[must_use]
     pub fn have_piece(&self, index: u32) -> bool {
         usize::try_from(index)
@@ -206,16 +258,19 @@ impl State {
             .unwrap_or(false)
     }
 
+    /// Returns total piece count for the torrent.
     #[must_use]
     pub const fn num_pieces(&self) -> u32 {
         self.num_pieces
     }
 
+    /// Returns the number of completed pieces.
     #[must_use]
     pub const fn completed_pieces(&self) -> usize {
         self.downloaded
     }
 
+    /// Returns `true` if every piece in the torrent is completed.
     #[must_use]
     pub fn is_complete(&self) -> bool {
         usize::try_from(self.num_pieces).is_ok_and(|expected| {
@@ -223,11 +278,13 @@ impl State {
         })
     }
 
+    /// Returns the torrent [`InfoHash`].
     #[must_use]
     pub const fn info_hash(&self) -> InfoHash {
         self.info_hash
     }
 
+    /// Returns a shared reference to the completion [`Bitfield`].
     #[must_use]
     pub const fn bitfield(&self) -> &Bitfield {
         &self.bit_field
@@ -239,8 +296,9 @@ impl TryFrom<&NormalisedInfo> for State {
 
     fn try_from(info: &NormalisedInfo) -> Result<Self, Self::Error> {
         let num_pieces = info.num_pieces();
-        let len = usize::try_from(num_pieces)
-            .map_err(|_| torrent::Error::InvalidTorrent("piece count exceeds usize"))?;
+        let len = usize::try_from(num_pieces).map_err(|_| {
+            torrent::Error::InvalidTorrent("piece count exceeds usize")
+        })?;
         Ok(Self {
             downloaded: 0,
             bit_field: Bitfield::new(len),
@@ -268,7 +326,10 @@ impl TryFrom<&[u8]> for State {
         let state: Self = ciborium::from_reader(value)
             .map_err(|x| io::Error::new(io::ErrorKind::InvalidData, x))?;
         let expected = usize::try_from(state.num_pieces).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "num_pieces exceeds usize")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "num_pieces exceeds usize",
+            )
         })?;
         if state.bit_field.len() != expected {
             return Err(io::Error::new(
@@ -281,6 +342,7 @@ impl TryFrom<&[u8]> for State {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use std::{collections::HashSet, env, future::Future};
 
@@ -375,8 +437,8 @@ mod tests {
     async fn reading_a_corrupted_state() {
         let metadata = Metadata::fake();
         let state = with_temp_dir(|| async {
-            let path = State::path(&metadata.info_hash).await.unwrap();
-
+            let path = State::path(&metadata.info_hash).unwrap();
+            fs::create_dir_all(path.parent().unwrap()).await.unwrap();
             fs::write(path, b"Definitely not a valid cbor")
                 .await
                 .unwrap();
@@ -434,7 +496,8 @@ mod tests {
 
     #[test]
     fn is_complete_works_on_full_bytes() {
-        let bf = Bitfield::from_bytes_checked([0b1111_1111, 0b1111_1111], 16).unwrap();
+        let bf = Bitfield::from_bytes_checked([0b1111_1111, 0b1111_1111], 16)
+            .unwrap();
         let state = State {
             bit_field: bf,
             num_pieces: 16,
@@ -446,7 +509,8 @@ mod tests {
 
     #[test]
     fn is_complete_works_on_partially_filled_bitfield() {
-        let bf = Bitfield::from_bytes_checked([0b1111_0111, 0b1111_1010], 13).unwrap();
+        let bf = Bitfield::from_bytes_checked([0b1111_0111, 0b1111_1010], 13)
+            .unwrap();
         let state = State {
             bit_field: bf,
             num_pieces: 13,
@@ -458,7 +522,8 @@ mod tests {
 
     #[test]
     fn is_complete_works_with_marker_helper() {
-        let bf = Bitfield::from_bytes_checked([0b1111_0111, 0b1110_0000], 13).unwrap();
+        let bf = Bitfield::from_bytes_checked([0b1111_0111, 0b1110_0000], 13)
+            .unwrap();
         let mut state = State {
             bit_field: bf,
             num_pieces: 13,
@@ -490,7 +555,7 @@ mod tests {
             state.mark_piece_complete(2).unwrap();
         }
 
-        assert!(state.downloaded <= state.num_pieces as usize);
+        assert!(state.downloaded <= usize::try_from(state.num_pieces).unwrap());
         assert_eq!(state.completed_pieces(), 1);
     }
 

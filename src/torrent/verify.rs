@@ -1,15 +1,85 @@
 use sha1::{Digest, Sha1};
-use tokio::fs;
 
-use crate::torrent::{
-    self, FileLayout, State, info::NormalisedInfo, storage::read_block,
+use crate::{
+    peer::Bitfield,
+    torrent::{
+        self, FileLayout, State,
+        info::NormalisedInfo,
+        storage::{any_file_exists, read_block},
+    },
 };
 
-/// Summary produced by [`verify_on_disk`].
+/// Summary produced by [`verify_on_disk`] and [`verify_pieces_on_disk`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifySummary {
+    /// Total number of pieces in the torrent.
     pub total_pieces: u32,
+    /// Number of pieces whose on-disk SHA-1 digest matched.
     pub verified_pieces: u32,
+}
+
+async fn verify_single_piece(
+    info: &NormalisedInfo,
+    layout: &FileLayout,
+    index: u32,
+) -> bool {
+    let Some(piece_len) = info.piece_len(index) else {
+        return false;
+    };
+    let Some(expected_hash) = info.piece_hash(index) else {
+        return false;
+    };
+    let Ok(bytes) = read_block(info, layout, index, 0, piece_len).await else {
+        return false;
+    };
+
+    let mut hasher = Sha1::new();
+    hasher.update(&bytes);
+    let actual: [u8; 20] = hasher.finalize().into();
+    &actual == expected_hash
+}
+
+/// Checks every piece in `info` against existing files on disk (`final_path` or `part_path`)
+/// without touching [`State`], returning `(VerifySummary, Bitfield)`.
+///
+/// # Errors
+/// Returns [`torrent::Error`] if `num_pieces` overflows `usize`.
+pub async fn verify_pieces_on_disk(
+    info: &NormalisedInfo,
+    layout: &FileLayout,
+) -> torrent::Result<(VerifySummary, Bitfield)> {
+    let total_pieces = info.num_pieces();
+    let bf_len = usize::try_from(total_pieces).map_err(|_| {
+        torrent::Error::InvalidTorrent("piece count exceeds usize")
+    })?;
+    let mut bitfield = Bitfield::new(bf_len);
+    let mut verified_pieces = 0u32;
+
+    if !any_file_exists(layout).await {
+        return Ok((
+            VerifySummary {
+                total_pieces,
+                verified_pieces: 0,
+            },
+            bitfield,
+        ));
+    }
+
+    for index in 0..total_pieces {
+        if verify_single_piece(info, layout, index).await
+            && bitfield.update(index).is_ok()
+        {
+            verified_pieces += 1;
+        }
+    }
+
+    Ok((
+        VerifySummary {
+            total_pieces,
+            verified_pieces,
+        },
+        bitfield,
+    ))
 }
 
 /// Checks every piece in `info` against existing files on disk (`final_path` or `part_path`),
@@ -23,55 +93,13 @@ pub async fn verify_on_disk(
     state: &mut State,
 ) -> torrent::Result<VerifySummary> {
     state.reset_progress();
-
-    let total_pieces = info.num_pieces();
-    let mut verified_pieces = 0u32;
-
-    // Quick pre-check: if none of the files exist on disk at all, skip hashing.
-    let mut any_exists = false;
-    for f in layout.files() {
-        if fs::try_exists(&f.final_path).await.unwrap_or(false)
-            || fs::try_exists(&f.part_path).await.unwrap_or(false)
-        {
-            any_exists = true;
-            break;
-        }
-    }
-    if !any_exists {
-        return Ok(VerifySummary {
-            total_pieces,
-            verified_pieces: 0,
-        });
-    }
-
-    for index in 0..total_pieces {
-        let Some(piece_len) = info.piece_len(index) else {
-            continue;
-        };
-        let Some(expected_hash) = info.piece_hash(index) else {
-            continue;
-        };
-
-        let Ok(bytes) = read_block(info, layout, index, 0, piece_len).await else {
-            continue;
-        };
-
-        let mut hasher = Sha1::new();
-        hasher.update(&bytes);
-        let actual: [u8; 20] = hasher.finalize().into();
-
-        if &actual == expected_hash && state.mark_piece_complete(index).is_ok() {
-            verified_pieces += 1;
-        }
-    }
-
-    Ok(VerifySummary {
-        total_pieces,
-        verified_pieces,
-    })
+    let (summary, bitfield) = verify_pieces_on_disk(info, layout).await?;
+    state.apply_verified_bitfield(bitfield);
+    Ok(summary)
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use serde_bytes::ByteBuf;
     use tempfile::TempDir;
@@ -89,14 +117,14 @@ mod tests {
         let piece0 = vec![0xAA; 16];
         let piece1 = vec![0xBB; 8];
 
-        let mut pieces = Vec::new();
-        pieces.extend_from_slice(&Sha1::digest(&piece0));
-        pieces.extend_from_slice(&Sha1::digest(&piece1));
+        let mut piece_hashes = Vec::new();
+        piece_hashes.extend_from_slice(&Sha1::digest(&piece0));
+        piece_hashes.extend_from_slice(&Sha1::digest(&piece1));
 
         let info = Info {
             name: "verify_pack".to_string(),
             piece_length: 16,
-            pieces: ByteBuf::from(pieces),
+            pieces: ByteBuf::from(piece_hashes),
             file_mode: FileMode::Multiple {
                 files: vec![
                     InfoFile {
@@ -110,7 +138,8 @@ mod tests {
                 ],
             },
         };
-        let norm = NormalisedInfo::try_new(&info, InfoHash::from([0x33; 20])).unwrap();
+        let norm =
+            NormalisedInfo::try_new(&info, InfoHash::from([0x33; 20])).unwrap();
         let layout = FileLayout::build(temp.path(), &norm).unwrap();
         fs::create_dir_all(layout.files()[0].part_path.parent().unwrap())
             .await
@@ -141,7 +170,8 @@ mod tests {
             .await
             .unwrap();
 
-        let summary2 = verify_on_disk(&norm, &layout, &mut state).await.unwrap();
+        let summary2 =
+            verify_on_disk(&norm, &layout, &mut state).await.unwrap();
         assert_eq!(summary2.verified_pieces, 2);
         assert!(state.is_complete());
     }

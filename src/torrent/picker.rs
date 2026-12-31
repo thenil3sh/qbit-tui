@@ -67,19 +67,42 @@ impl PiecePicker {
     /// - If every missing piece available from `peer_bf` is already in flight, picks a random
     ///   missing piece available from `peer_bf` in endgame mode (`is_endgame = true`).
     #[must_use]
-    pub fn pick_next(&self, peer_bf: &Bitfield, state: &State) -> Option<(u32, bool)> {
+    pub fn pick_next(
+        &self,
+        peer_bf: &Bitfield,
+        state: &State,
+    ) -> Option<(u32, bool)> {
         let mut rng = rand::rng();
 
-        if state.completed_pieces() == 0 {
-            let random_first = peer_bf
+        if state.completed_pieces() == 0
+            && let Some(idx) = peer_bf
                 .iter_missing_for(state.bitfield())
-                .filter(|&idx| !state.is_in_flight(idx) && !state.is_pending_commit(idx))
-                .choose(&mut rng);
-            if let Some(idx) = random_first {
-                return Some((idx, false));
-            }
+                .filter(|&idx| {
+                    !state.is_in_flight(idx) && !state.is_pending_commit(idx)
+                })
+                .choose(&mut rng)
+        {
+            return Some((idx, false));
         }
 
+        if let Some(idx) = self.pick_rarest(peer_bf, state, &mut rng) {
+            return Some((idx, false));
+        }
+
+        // Endgame: only pieces still in flight (not already verified/pending commit).
+        peer_bf
+            .iter_missing_for(state.bitfield())
+            .filter(|&idx| !state.is_pending_commit(idx))
+            .choose(&mut rng)
+            .map(|idx| (idx, true))
+    }
+
+    fn pick_rarest(
+        &self,
+        peer_bf: &Bitfield,
+        state: &State,
+        rng: &mut impl rand::Rng,
+    ) -> Option<u32> {
         let mut min_avail = u32::MAX;
         let mut rarest_candidates: Vec<u32> = Vec::new();
 
@@ -97,30 +120,29 @@ impl PiecePicker {
             }
         }
 
-        if let Some(&chosen) = rarest_candidates.iter().choose(&mut rng) {
-            return Some((chosen, false));
-        }
-
-        // Endgame: only pieces still in flight (not already verified/pending commit).
-        let endgame_candidate = peer_bf
-            .iter_missing_for(state.bitfield())
-            .filter(|&idx| !state.is_pending_commit(idx))
-            .choose(&mut rng);
-        endgame_candidate.map(|idx| (idx, true))
+        rarest_candidates.into_iter().choose(rng)
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::torrent::{Info, InfoHash, info::{FileMode, NormalisedInfo}};
+    use crate::torrent::{
+        Info, InfoHash,
+        info::{FileMode, NormalisedInfo},
+    };
     use serde_bytes::ByteBuf;
 
     fn make_state(num_pieces: u32) -> State {
         let info = Info {
             name: "test".to_string(),
             piece_length: 16384,
-            pieces: ByteBuf::from(vec![0u8; num_pieces as usize * 20]),
+            pieces: ByteBuf::from(vec![
+                0u8;
+                usize::try_from(num_pieces).unwrap()
+                    * 20
+            ]),
             file_mode: FileMode::Single {
                 length: u64::from(num_pieces) * 16384,
             },
@@ -149,8 +171,8 @@ mod tests {
         picker.on_peer_bitfield(&peer_b);
 
         // Piece 3 has availability 1; pieces 1 and 2 have availability 2.
-        let (picked, endgame) = picker.pick_next(&peer_a, &state).unwrap();
-        assert_eq!(picked, 3);
+        let (choice, endgame) = picker.pick_next(&peer_a, &state).unwrap();
+        assert_eq!(choice, 3);
         assert!(!endgame);
 
         // On disconnect, availability decrements properly.
@@ -170,8 +192,8 @@ mod tests {
         peer.update(1).unwrap();
         picker.on_peer_bitfield(&peer);
 
-        let (picked, endgame) = picker.pick_next(&peer, &state).unwrap();
-        assert_eq!(picked, 1);
+        let (choice, endgame) = picker.pick_next(&peer, &state).unwrap();
+        assert_eq!(choice, 1);
         assert!(endgame);
     }
 }

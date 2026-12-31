@@ -7,24 +7,31 @@ use crate::{
 
 const PROTOCOL_HEADER: &[u8; 19] = b"BitTorrent protocol";
 
+/// Fixed 68-byte BEP-3 `BitTorrent` peer handshake packet.
 #[derive(Clone, Copy, Debug)]
 pub struct Handshake([u8; 68]);
 
 impl Handshake {
     /// Returns raw handshaking template leaving `info_hash` bytes (`28..48`) zeroed.
-    fn raw() -> [u8; 68] {
+    fn raw(peer_id: peer::id::Id) -> [u8; 68] {
         let mut buffer = [0u8; 68];
         buffer[0] = 19;
         buffer[1..20].copy_from_slice(PROTOCOL_HEADER);
-        buffer[48..].copy_from_slice(&peer::ID);
+        buffer[48..].copy_from_slice(peer_id.as_bytes());
 
         buffer
     }
 
-    /// Builds a 68-byte `BitTorrent` handshake for `info_hash`.
+    /// Builds a 68-byte `BitTorrent` handshake for `info_hash` using the default process `peer_id`.
     #[must_use]
     pub fn new(info_hash: &InfoHash) -> Self {
-        let mut buffer = Self::raw();
+        Self::with_peer_id(info_hash, *peer::ID)
+    }
+
+    /// Builds a 68-byte `BitTorrent` handshake for `info_hash` and an explicit `peer_id`.
+    #[must_use]
+    pub fn with_peer_id(info_hash: &InfoHash, peer_id: peer::id::Id) -> Self {
+        let mut buffer = Self::raw(peer_id);
         buffer[28..48].copy_from_slice(info_hash.as_ref());
 
         Self(buffer)
@@ -41,7 +48,10 @@ impl Handshake {
     ///
     /// # Errors
     /// Returns [`io::ErrorKind::InvalidData`] if the protocol header or `info_hash` mismatches.
-    pub fn validate_response(&self, response: &[u8; 68]) -> io::Result<[u8; 20]> {
+    pub fn validate_response(
+        &self,
+        response: &[u8; 68],
+    ) -> io::Result<[u8; 20]> {
         let (remote_hash, remote_peer_id) = Self::parse(response)?;
         if remote_hash.as_ref() != &self.0[28..48] {
             return Err(io::Error::new(
@@ -88,7 +98,7 @@ impl From<&InfoHash> for Handshake {
 
 impl From<&[u8; 20]> for Handshake {
     fn from(info_hash: &[u8; 20]) -> Self {
-        let mut raw_buf = Self::raw();
+        let mut raw_buf = Self::raw(*peer::ID);
         raw_buf[28..48].copy_from_slice(info_hash);
         Self(raw_buf)
     }
@@ -107,6 +117,7 @@ impl AsMut<[u8; 68]> for Handshake {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

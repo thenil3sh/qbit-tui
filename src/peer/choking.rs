@@ -3,7 +3,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -15,16 +15,109 @@ use crate::peer::id::Id;
 /// Commands dispatched from the torrent coordinator / choker to an active `PeerSession`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionCommand {
+    /// Update whether we are choking the remote peer (`true` = choke).
     SetChoking(bool),
+    /// Cancel any in-flight requests for the given piece index.
     CancelPiece(u32),
+    /// Request graceful session loop termination.
     Shutdown,
+}
+
+/// Compact 4-bit peer wire choking and interest state (`Copy`, `u8`-backed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerWireFlags(u8);
+
+impl Default for PeerWireFlags {
+    fn default() -> Self {
+        Self::INITIAL
+    }
+}
+
+impl PeerWireFlags {
+    const IS_CHOKING: u8 = 1 << 0;
+    const IS_INTERESTED: u8 = 1 << 1;
+    const AM_CHOKING: u8 = 1 << 2;
+    const AM_INTERESTED: u8 = 1 << 3;
+    const ALL_MASK: u8 = Self::IS_CHOKING
+        | Self::IS_INTERESTED
+        | Self::AM_CHOKING
+        | Self::AM_INTERESTED;
+
+    /// Default BEP-3 initial connection state: both sides choking, neither interested.
+    pub const INITIAL: Self = Self(Self::IS_CHOKING | Self::AM_CHOKING);
+
+    /// Constructs flags from the lower 4 bits of `bits`.
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & Self::ALL_MASK)
+    }
+
+    /// Returns the underlying packed 4-bit mask.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` if the remote peer is choking us.
+    #[must_use]
+    pub const fn is_choking(self) -> bool {
+        (self.0 & Self::IS_CHOKING) != 0
+    }
+
+    /// Returns `true` if the remote peer is interested in our pieces.
+    #[must_use]
+    pub const fn is_interested(self) -> bool {
+        (self.0 & Self::IS_INTERESTED) != 0
+    }
+
+    /// Returns `true` if we are choking the remote peer.
+    #[must_use]
+    pub const fn am_choking(self) -> bool {
+        (self.0 & Self::AM_CHOKING) != 0
+    }
+
+    /// Returns `true` if we are interested in the remote peer's pieces.
+    #[must_use]
+    pub const fn am_interested(self) -> bool {
+        (self.0 & Self::AM_INTERESTED) != 0
+    }
+
+    /// Sets whether the remote peer is choking us.
+    pub const fn set_is_choking(&mut self, value: bool) {
+        self.set_bit(Self::IS_CHOKING, value);
+    }
+
+    /// Sets whether the remote peer is interested in our pieces.
+    pub const fn set_is_interested(&mut self, value: bool) {
+        self.set_bit(Self::IS_INTERESTED, value);
+    }
+
+    /// Sets whether we are choking the remote peer.
+    pub const fn set_am_choking(&mut self, value: bool) {
+        self.set_bit(Self::AM_CHOKING, value);
+    }
+
+    /// Sets whether we are interested in the remote peer's pieces.
+    pub const fn set_am_interested(&mut self, value: bool) {
+        self.set_bit(Self::AM_INTERESTED, value);
+    }
+
+    const fn set_bit(&mut self, mask: u8, value: bool) {
+        if value {
+            self.0 |= mask;
+        } else {
+            self.0 &= !mask;
+        }
+    }
 }
 
 /// Lock-free per-peer counters and wire state flags shared between `PeerSession`
 /// and the choking coordinator / TUI snapshot loop.
 #[derive(Debug)]
 pub struct PeerMetrics {
+    /// Remote peer socket address.
     pub addr: SocketAddr,
+    /// Optional 20-byte peer ID.
     pub peer_id: Option<Id>,
     downloaded_bytes: AtomicU64,
     uploaded_bytes: AtomicU64,
@@ -32,13 +125,11 @@ pub struct PeerMetrics {
     prev_uploaded: AtomicU64,
     down_rate_bps: AtomicU64,
     up_rate_bps: AtomicU64,
-    is_choking: AtomicBool,
-    is_interested: AtomicBool,
-    am_choking: AtomicBool,
-    am_interested: AtomicBool,
+    flags: AtomicU8,
 }
 
 impl PeerMetrics {
+    /// Creates zeroed metrics initialized to [`PeerWireFlags::INITIAL`].
     #[must_use]
     pub const fn new(addr: SocketAddr, peer_id: Option<Id>) -> Self {
         Self {
@@ -50,73 +141,77 @@ impl PeerMetrics {
             prev_uploaded: AtomicU64::new(0),
             down_rate_bps: AtomicU64::new(0),
             up_rate_bps: AtomicU64::new(0),
-            is_choking: AtomicBool::new(true),
-            is_interested: AtomicBool::new(false),
-            am_choking: AtomicBool::new(true),
-            am_interested: AtomicBool::new(false),
+            flags: AtomicU8::new(PeerWireFlags::INITIAL.bits()),
         }
     }
 
+    /// Adds `bytes` to the cumulative downloaded counter.
     pub fn add_downloaded(&self, bytes: u64) {
         self.downloaded_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// Adds `bytes` to the cumulative uploaded counter.
     pub fn add_uploaded(&self, bytes: u64) {
         self.uploaded_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    #[allow(clippy::fn_params_excessive_bools)]
-    pub fn set_flags(
-        &self,
-        is_choking: bool,
-        is_interested: bool,
-        am_choking: bool,
-        am_interested: bool,
-    ) {
-        self.is_choking.store(is_choking, Ordering::Relaxed);
-        self.is_interested.store(is_interested, Ordering::Relaxed);
-        self.am_choking.store(am_choking, Ordering::Relaxed);
-        self.am_interested.store(am_interested, Ordering::Relaxed);
+    /// Stores the peer's current [`PeerWireFlags`] atomically.
+    pub fn set_flags(&self, flags: PeerWireFlags) {
+        self.flags.store(flags.bits(), Ordering::Relaxed);
     }
 
+    /// Loads the peer's current [`PeerWireFlags`] atomically.
+    #[must_use]
+    pub fn flags(&self) -> PeerWireFlags {
+        PeerWireFlags::from_bits(self.flags.load(Ordering::Relaxed))
+    }
+
+    /// Returns total downloaded bytes recorded for this peer.
     #[must_use]
     pub fn downloaded_bytes(&self) -> u64 {
         self.downloaded_bytes.load(Ordering::Relaxed)
     }
 
+    /// Returns total uploaded bytes recorded for this peer.
     #[must_use]
     pub fn uploaded_bytes(&self) -> u64 {
         self.uploaded_bytes.load(Ordering::Relaxed)
     }
 
+    /// Returns smoothed download rate in bytes/sec.
     #[must_use]
     pub fn down_rate_bps(&self) -> u64 {
         self.down_rate_bps.load(Ordering::Relaxed)
     }
 
+    /// Returns smoothed upload rate in bytes/sec.
     #[must_use]
     pub fn up_rate_bps(&self) -> u64 {
         self.up_rate_bps.load(Ordering::Relaxed)
     }
 
+    /// Returns `true` if the remote peer is choking us.
     #[must_use]
     pub fn is_choking(&self) -> bool {
-        self.is_choking.load(Ordering::Relaxed)
+        self.flags().is_choking()
     }
 
+    /// Returns `true` if the remote peer is interested in our pieces.
     #[must_use]
     pub fn is_interested(&self) -> bool {
-        self.is_interested.load(Ordering::Relaxed)
+        self.flags().is_interested()
     }
 
+    /// Returns `true` if we are choking the remote peer.
     #[must_use]
     pub fn am_choking(&self) -> bool {
-        self.am_choking.load(Ordering::Relaxed)
+        self.flags().am_choking()
     }
 
+    /// Returns `true` if we are interested in the remote peer's pieces.
     #[must_use]
     pub fn am_interested(&self) -> bool {
-        self.am_interested.load(Ordering::Relaxed)
+        self.flags().am_interested()
     }
 
     /// Updates rolling throughput estimates over `elapsed`.
@@ -180,6 +275,7 @@ impl Default for ChokeCoordinator {
 }
 
 impl ChokeCoordinator {
+    /// Creates a coordinator allowing up to `max_unchoked` regular unchoke slots (minimum 1).
     #[must_use]
     pub fn new(max_unchoked: usize) -> Self {
         Self {
@@ -220,28 +316,53 @@ impl ChokeCoordinator {
         self.peers.remove(&id).map(|p| p.metrics)
     }
 
+    /// Returns the number of currently registered peer sessions.
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.peers.len()
     }
 
+    /// Returns cloned handles to every registered peer's [`PeerMetrics`].
     #[must_use]
     pub fn metrics_snapshot(&self) -> Vec<Arc<PeerMetrics>> {
         self.peers.values().map(|p| p.metrics.clone()).collect()
     }
 
+    /// Returns `true` if any active session is registered with `peer_id`.
+    #[must_use]
+    pub fn has_peer_id(&self, peer_id: Id) -> bool {
+        self.peers
+            .values()
+            .any(|p| p.metrics.peer_id == Some(peer_id))
+    }
+
+    /// Sums cumulative `(downloaded_bytes, uploaded_bytes)` across all active sessions
+    /// without allocating a snapshot vector.
+    #[must_use]
+    pub fn total_active_bytes(&self) -> (u64, u64) {
+        self.peers.values().fold((0u64, 0u64), |(down, up), peer| {
+            (
+                down.saturating_add(peer.metrics.downloaded_bytes()),
+                up.saturating_add(peer.metrics.uploaded_bytes()),
+            )
+        })
+    }
+
+    /// Recomputes smoothed throughput rates for all registered peers over `elapsed`.
     pub fn sample_rates(&self, elapsed: Duration) {
         for peer in self.peers.values() {
             peer.metrics.sample_rates(elapsed);
         }
     }
 
+    /// Broadcasts a non-blocking `CancelPiece` command to all registered sessions.
     pub fn broadcast_cancel(&self, piece_index: u32) {
         for peer in self.peers.values() {
             let _ = peer.tx.try_send(SessionCommand::CancelPiece(piece_index));
         }
     }
 
+    /// Sends `SessionCommand::Shutdown` to all registered sessions.
     pub async fn shutdown_all(&self) {
         for peer in self.peers.values() {
             let _ = peer.tx.send(SessionCommand::Shutdown).await;
@@ -270,6 +391,22 @@ impl ChokeCoordinator {
     /// 3rd call (30 seconds). When `advance_round` is `false` (idle-slot fill), preserves the
     /// current optimistic timer cadence unless the optimistic slot became empty/uninterested.
     pub fn evaluate(&mut self, is_seeding: bool, advance_round: bool) {
+        let interested = self.interested_peers_by_rate(is_seeding);
+        let mut unchoked_set: HashSet<u64> = interested
+            .iter()
+            .take(self.max_unchoked)
+            .map(|(id, _)| *id)
+            .collect();
+
+        self.update_optimistic_peer(&interested, &unchoked_set, advance_round);
+        if let Some(opt_id) = self.optimistic_peer {
+            unchoked_set.insert(opt_id);
+        }
+
+        self.apply_choking_decisions(&unchoked_set);
+    }
+
+    fn interested_peers_by_rate(&self, is_seeding: bool) -> Vec<(u64, u64)> {
         let mut interested: Vec<(u64, u64)> = self
             .peers
             .iter()
@@ -286,13 +423,15 @@ impl ChokeCoordinator {
 
         // Sort descending by throughput, breaking ties deterministically by session id.
         interested.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        interested
+    }
 
-        let mut unchoked_set: HashSet<u64> = interested
-            .iter()
-            .take(self.max_unchoked)
-            .map(|(id, _)| *id)
-            .collect();
-
+    fn update_optimistic_peer(
+        &mut self,
+        interested: &[(u64, u64)],
+        regular_unchoked: &HashSet<u64>,
+        advance_round: bool,
+    ) {
         let optimistic_invalid = self.optimistic_peer.is_none_or(|opt_id| {
             !self
                 .peers
@@ -308,36 +447,40 @@ impl ChokeCoordinator {
             optimistic_invalid
         };
 
-        if rotate_optimistic {
-            let remaining: Vec<u64> = interested
-                .iter()
-                .map(|(id, _)| *id)
-                .filter(|id| !unchoked_set.contains(id))
-                .collect();
-            if remaining.is_empty() {
-                self.optimistic_peer = None;
-            } else if let Some(&chosen) = remaining.get(self.optimistic_cursor % remaining.len()) {
-                self.optimistic_cursor = self.optimistic_cursor.wrapping_add(1);
-                self.optimistic_peer = Some(chosen);
-            }
+        if !rotate_optimistic {
+            return;
         }
 
-        if let Some(opt_id) = self.optimistic_peer {
-            unchoked_set.insert(opt_id);
+        let remaining: Vec<u64> = interested
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !regular_unchoked.contains(id))
+            .collect();
+        if remaining.is_empty() {
+            self.optimistic_peer = None;
+        } else if let Some(&chosen) =
+            remaining.get(self.optimistic_cursor % remaining.len())
+        {
+            self.optimistic_cursor = self.optimistic_cursor.wrapping_add(1);
+            self.optimistic_peer = Some(chosen);
         }
+    }
 
+    fn apply_choking_decisions(&self, unchoked_set: &HashSet<u64>) {
         for (&id, peer) in &self.peers {
-            let should_unchoke = unchoked_set.contains(&id) && peer.metrics.is_interested();
+            let should_unchoke =
+                unchoked_set.contains(&id) && peer.metrics.is_interested();
             let should_choke = !should_unchoke;
-            let currently_choking = peer.metrics.am_choking();
-            if currently_choking != should_choke {
-                let _ = peer.tx.try_send(SessionCommand::SetChoking(should_choke));
+            if peer.metrics.am_choking() != should_choke {
+                let _ =
+                    peer.tx.try_send(SessionCommand::SetChoking(should_choke));
             }
         }
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -356,8 +499,12 @@ mod tests {
         let (id3, m3, mut rx3) = coord.register(addr(1003), None);
         let (id4, m4, mut rx4) = coord.register(addr(1004), None);
 
+        let mut initial_flags = PeerWireFlags::INITIAL;
+        initial_flags.set_is_choking(false);
+        initial_flags.set_is_interested(true);
+        initial_flags.set_am_interested(true);
         for m in [&m1, &m2, &m3, &m4] {
-            m.set_flags(false, true, true, true);
+            m.set_flags(initial_flags);
         }
         m1.add_downloaded(10_000);
         m2.add_downloaded(5_000);
@@ -373,10 +520,12 @@ mod tests {
         assert!(rx4.try_recv().is_err()); // stays choked
 
         // Simulate applied state
-        m1.set_flags(false, true, false, true);
-        m2.set_flags(false, true, false, true);
-        m3.set_flags(false, true, false, true);
-        m4.set_flags(false, true, true, true);
+        let mut unchoked_flags = initial_flags;
+        unchoked_flags.set_am_choking(false);
+        m1.set_flags(unchoked_flags);
+        m2.set_flags(unchoked_flags);
+        m3.set_flags(unchoked_flags);
+        m4.set_flags(initial_flags);
 
         // Rounds 1 & 2 keep optimistic slot (id3)
         coord.evaluate(false, true);

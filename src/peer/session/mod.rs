@@ -1,31 +1,40 @@
 mod core;
 mod error;
-mod event;
 pub(crate) mod interest;
 mod piece;
 mod protocol;
 mod runtime;
 
-pub use core::{ChokingMode, Session};
+pub use core::{ChokingMode, CoordinatorHandles, Session, SessionContext};
 pub use error::{Error, Result};
-pub use event::Event;
-pub use piece::Piece;
+pub(crate) use piece::Piece;
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
-    use std::{env, net::Ipv4Addr, sync::Arc, time::Duration};
+    use std::{
+        env,
+        net::Ipv4Addr,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use serde_bytes::ByteBuf;
     use serial_test::serial;
     use sha1::{Digest, Sha1};
     use tempfile::TempDir;
-    use tokio::{fs, net::TcpListener, sync::Mutex, time::timeout};
+    use tokio::{
+        fs,
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::timeout,
+    };
 
     use super::Session;
     use crate::{
-        peer::{Connection, Handshake, Peer},
+        peer::{Connection, Handshake, Message, Peer, SessionError},
         torrent::{
-            Committer, FileLayout, Info, InfoHash, State,
+            CommitEvent, Committer, FileLayout, Info, InfoHash, State,
             info::{FileMode, InfoFile, NormalisedInfo},
         },
     };
@@ -43,15 +52,19 @@ mod tests {
         }
 
         // 2 files spanning 3 pieces (piece_length = 20_000, > 16384 so multi-block pieces too!)
-        let file1_data: Vec<u8> = (0..25_000u32).map(|i| (i % 251) as u8).collect();
-        let file2_data: Vec<u8> = (0..22_000u32).map(|i| ((i * 7) % 241) as u8).collect();
+        let file1_data: Vec<u8> = (0..25_000u32)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let file2_data: Vec<u8> = (0..22_000u32)
+            .map(|i| u8::try_from((i * 7) % 241).unwrap())
+            .collect();
         let mut full_data = Vec::new();
         full_data.extend_from_slice(&file1_data);
         full_data.extend_from_slice(&file2_data);
 
         let piece_len = 20_000u32;
         let mut pieces = Vec::new();
-        for chunk in full_data.chunks(piece_len as usize) {
+        for chunk in full_data.chunks(usize::try_from(piece_len).unwrap()) {
             pieces.extend_from_slice(&Sha1::digest(chunk));
         }
 
@@ -62,11 +75,11 @@ mod tests {
             file_mode: FileMode::Multiple {
                 files: vec![
                     InfoFile {
-                        length: file1_data.len() as u64,
+                        length: u64::try_from(file1_data.len()).unwrap(),
                         path: vec!["sub".to_string(), "one.bin".to_string()],
                     },
                     InfoFile {
-                        length: file2_data.len() as u64,
+                        length: u64::try_from(file2_data.len()).unwrap(),
                         path: vec!["two.bin".to_string()],
                     },
                 ],
@@ -82,7 +95,9 @@ mod tests {
             .atomic();
 
         // Populate seeder's finalized files & state
-        for (entry, data) in seeder_layout.files().iter().zip([&file1_data, &file2_data]) {
+        for (entry, data) in
+            seeder_layout.files().iter().zip([&file1_data, &file2_data])
+        {
             fs::create_dir_all(entry.final_path.parent().unwrap())
                 .await
                 .unwrap();
@@ -94,7 +109,7 @@ mod tests {
         }
         assert!(seeder_state.is_complete());
         let seeder_state = Arc::new(Mutex::new(seeder_state));
-        let seeder_committer = Committer::new(
+        let (_seeder_committer, seeder_committer_handle) = Committer::new(
             seeder_state.clone(),
             seeder_hash,
             seeder_info.clone(),
@@ -105,11 +120,14 @@ mod tests {
         let leecher_info = NormalisedInfo::try_new(&raw_info, seeder_hash)
             .unwrap()
             .atomic();
-        let leecher_layout = FileLayout::build(leecher_dir.path(), &leecher_info)
-            .unwrap()
-            .atomic();
-        let leecher_state = Arc::new(Mutex::new(State::try_from(leecher_info.as_ref()).unwrap()));
-        let mut leecher_committer = Committer::new(
+        let leecher_layout =
+            FileLayout::build(leecher_dir.path(), &leecher_info)
+                .unwrap()
+                .atomic();
+        let leecher_state = Arc::new(Mutex::new(
+            State::try_from(leecher_info.as_ref()).unwrap(),
+        ));
+        let (mut leecher_committer, leecher_committer_handle) = Committer::new(
             leecher_state.clone(),
             seeder_hash,
             leecher_info.clone(),
@@ -120,8 +138,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let seeder_task = tokio::spawn({
-            let seeder_rx = seeder_committer.listener();
-            let seeder_tx = seeder_committer.sender();
+            let seeder_rx = seeder_committer_handle.subscribe();
+            let seeder_tx = seeder_committer_handle.sender();
             async move {
                 let (sock, peer_addr) = listener.accept().await.unwrap();
                 let mut conn = Connection::from_stream(
@@ -146,16 +164,21 @@ mod tests {
             }
         });
 
-        let leecher_rx = leecher_committer.listener();
-        let leecher_tx = leecher_committer.sender();
+        let leecher_rx = leecher_committer_handle.subscribe();
+        let leecher_tx = leecher_committer_handle.sender();
+        drop(leecher_committer_handle);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let committer_handle = tokio::spawn(async move {
-            leecher_committer.run_with_shutdown(shutdown_rx).await.unwrap();
+            leecher_committer
+                .run_with_shutdown(shutdown_rx)
+                .await
+                .unwrap();
         });
 
-        let mut leecher_conn = Connection::connect(Peer::new(Ipv4Addr::LOCALHOST, addr.port()))
-            .await
-            .unwrap();
+        let mut leecher_conn =
+            Connection::connect(Peer::new(Ipv4Addr::LOCALHOST, addr.port()))
+                .await
+                .unwrap();
         leecher_conn
             .handshake(Handshake::new(&seeder_hash))
             .await
@@ -177,8 +200,11 @@ mod tests {
         // Wait until leecher finishes all pieces and committer finalizes files
         timeout(Duration::from_secs(5), async {
             loop {
-                if leecher_state.lock().await.is_complete()
-                    && leecher_layout.files().iter().all(|f| f.final_path.exists())
+                if leecher_state.lock().unwrap().is_complete()
+                    && leecher_layout
+                        .files()
+                        .iter()
+                        .all(|f| f.final_path.exists())
                 {
                     break;
                 }
@@ -209,5 +235,159 @@ mod tests {
                 None => env::remove_var("XDG_STATE_HOME"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn session_inactivity_deadline_expires_despite_keepalive_ticks() {
+        let out_dir = TempDir::new().unwrap();
+        let raw_info = Info {
+            name: "idle.bin".to_string(),
+            piece_length: 16_384,
+            pieces: ByteBuf::from(vec![0u8; 20]),
+            file_mode: FileMode::Single { length: 16_384 },
+        };
+        let hash = InfoHash::from([0x31; 20]);
+        let info = NormalisedInfo::try_new(&raw_info, hash).unwrap().atomic();
+        let layout = FileLayout::build(out_dir.path(), &info).unwrap().atomic();
+        let state =
+            Arc::new(Mutex::new(State::try_from(info.as_ref()).unwrap()));
+        let (commit_tx, _) = tokio::sync::mpsc::channel(4);
+        let (_btx, commit_rx) = tokio::sync::broadcast::channel(4);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            // Read client handshake/bitfield/choke/keepalives without ever replying.
+            while sock.read(&mut buf).await.unwrap_or(0) > 0 {}
+        });
+
+        let conn =
+            Connection::connect(Peer::new(Ipv4Addr::LOCALHOST, addr.port()))
+                .await
+                .unwrap();
+        let mut session =
+            Session::new(conn, info, layout, state, commit_tx, commit_rx);
+
+        let err = session
+            .run_with_timeouts(
+                Duration::from_millis(25),
+                Duration::from_millis(80),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SessionError::TimeOut));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn session_snub_timeout_cancels_and_releases_in_flight_piece() {
+        let out_dir = TempDir::new().unwrap();
+        let raw_info = Info {
+            name: "snub.bin".to_string(),
+            piece_length: 16_384,
+            pieces: ByteBuf::from(vec![0u8; 20]),
+            file_mode: FileMode::Single { length: 16_384 },
+        };
+        let hash = InfoHash::from([0x32; 20]);
+        let info = NormalisedInfo::try_new(&raw_info, hash).unwrap().atomic();
+        let layout = FileLayout::build(out_dir.path(), &info).unwrap().atomic();
+        let state =
+            Arc::new(Mutex::new(State::try_from(info.as_ref()).unwrap()));
+        let (commit_tx, _) = tokio::sync::mpsc::channel(4);
+        let (_btx, commit_rx) = tokio::sync::broadcast::channel(4);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Send Bitfield([0x80]) + Unchoke, then stay silent on Request.
+            sock.write_all(&Message::Bitfield(vec![0x80].into()).encode())
+                .await
+                .unwrap();
+            sock.write_all(&Message::Unchoke.encode()).await.unwrap();
+            let mut buf = [0u8; 512];
+            while sock.read(&mut buf).await.unwrap_or(0) > 0 {}
+        });
+
+        let conn =
+            Connection::connect(Peer::new(Ipv4Addr::LOCALHOST, addr.port()))
+                .await
+                .unwrap();
+        let mut session = Session::new(
+            conn,
+            info,
+            layout,
+            state.clone(),
+            commit_tx,
+            commit_rx,
+        );
+
+        let err = session
+            .run_with_timeouts(
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_millis(60),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SessionError::TimeOut));
+        assert!(!state.lock().unwrap().is_in_flight(0));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn session_reconciles_current_piece_after_broadcast_lag() {
+        let out_dir = TempDir::new().unwrap();
+        let raw_info = Info {
+            name: "lag.bin".to_string(),
+            piece_length: 16_384,
+            pieces: ByteBuf::from(vec![0u8; 40]),
+            file_mode: FileMode::Single { length: 32_768 },
+        };
+        let hash = InfoHash::from([0x33; 20]);
+        let info = NormalisedInfo::try_new(&raw_info, hash).unwrap().atomic();
+        let layout = FileLayout::build(out_dir.path(), &info).unwrap().atomic();
+        let state =
+            Arc::new(Mutex::new(State::try_from(info.as_ref()).unwrap()));
+        let (commit_tx, _) = tokio::sync::mpsc::channel(4);
+        // Tiny capacity = 1 so sending 3 events guarantees RecvError::Lagged
+        let (btx, commit_rx) = tokio::sync::broadcast::channel(1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            while sock.read(&mut buf).await.unwrap_or(0) > 0 {}
+        });
+
+        let conn =
+            Connection::connect(Peer::new(Ipv4Addr::LOCALHOST, addr.port()))
+                .await
+                .unwrap();
+        let mut session = Session::new(
+            conn,
+            info,
+            layout,
+            state.clone(),
+            commit_tx,
+            commit_rx,
+        );
+        session.current_piece = Some(crate::peer::Piece::new(0, 16_384));
+        state.lock().unwrap().mark_piece_complete(0).unwrap();
+
+        let _ = btx.send(CommitEvent::PieceCommit(0));
+        let _ = btx.send(CommitEvent::PieceCommit(1));
+        assert!(matches!(
+            session.commit_rx.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+        ));
+
+        session.reconcile_lagged_commits().await.unwrap();
+        assert!(session.current_piece.is_none());
+        server.abort();
     }
 }

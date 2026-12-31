@@ -1,13 +1,14 @@
+//! Command-line flag definitions via `clap`.
+
 use std::path::PathBuf;
 
 use clap::Parser;
 
 use crate::engine::EngineConfig;
 
-/// qbit — Minimal BitTorrent client with a live Ratatui TUI and headless mode.
+/// `qbit` — Minimal `BitTorrent` client with a live `Ratatui` TUI and headless mode.
 #[derive(Parser, Debug, Clone, PartialEq)]
 #[command(name = "qbit", version, about)]
-#[allow(clippy::doc_markdown)]
 pub struct Cli {
     /// One or more `.torrent` files to load on startup.
     #[arg(value_name = "TORRENT_FILE")]
@@ -33,7 +34,7 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub no_seed: bool,
 
-    /// Stop seeding once upload/total_length reaches this ratio (e.g. `1.5`).
+    /// Stop seeding once `upload/total_length` reaches this ratio (e.g. `1.5`).
     #[arg(long, value_name = "RATIO")]
     pub seed_ratio: Option<f64>,
 
@@ -46,10 +47,9 @@ impl Cli {
     /// Converts parsed CLI flags into an [`EngineConfig`].
     #[must_use]
     pub fn to_engine_config(&self) -> EngineConfig {
-        let output_dir = self
-            .output
-            .clone()
-            .unwrap_or_else(|| dirs::download_dir().unwrap_or_else(|| PathBuf::from(".")));
+        let output_dir = self.output.clone().unwrap_or_else(|| {
+            dirs::download_dir().unwrap_or_else(|| PathBuf::from("."))
+        });
         EngineConfig {
             output_dir,
             listen_port: self.port,
@@ -63,6 +63,7 @@ impl Cli {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -106,7 +107,7 @@ mod tests {
     #[test]
     fn parses_empty_args_with_sane_defaults() {
         let cli = Cli::try_parse_from(["qbit"]).unwrap();
-        assert!(cli.torrents.is_empty());
+        assert_eq!(cli.torrents, Vec::<PathBuf>::new());
         assert_eq!(cli.port, 6881);
         assert_eq!(cli.max_peers, 50);
         assert!(!cli.headless);

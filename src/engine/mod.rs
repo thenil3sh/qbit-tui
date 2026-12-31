@@ -1,27 +1,34 @@
-use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, net::SocketAddr, path::Path, sync::Arc,
+    time::Duration,
+};
 
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
-    time::MissedTickBehavior,
+    time::{MissedTickBehavior, timeout},
 };
 use tracing::{debug, info, warn};
 
+mod actor;
+/// Engine runtime configuration.
 pub mod config;
+/// Engine-level error types.
 pub mod error;
+/// Live telemetry snapshot models.
 pub mod snapshot;
-mod torrent_actor;
 
 pub use config::EngineConfig;
 pub use error::{Error, Result};
 pub use snapshot::{
-    ClientSnapshot, FileSnapshot, PeerSnapshot, PieceVisualState, TorrentSnapshot, TorrentStatus,
+    ClientSnapshot, FileSnapshot, PeerSnapshot, PieceVisualState,
+    TorrentSnapshot, TorrentStatus,
 };
 
 use crate::{
-    engine::torrent_actor::{ActorCommand, TorrentActor},
-    peer::{Connection, Handshake, Peer},
+    engine::actor::{ActorCommand, TorrentActor, TorrentActorArgs},
+    peer::{Connection, Handshake, Peer, id::Id as PeerId},
     torrent::{FileLayout, InfoHash, Metadata, State, info::NormalisedInfo},
 };
 
@@ -62,16 +69,19 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
+    /// Returns the TCP listen port bound by the engine.
     #[must_use]
     pub const fn listen_port(&self) -> u16 {
         self.listen_port
     }
 
+    /// Subscribes to live [`ClientSnapshot`] updates via a `watch` channel.
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<ClientSnapshot> {
         self.snapshot_rx.clone()
     }
 
+    /// Returns a cloned copy of the most recent [`ClientSnapshot`].
     #[must_use]
     pub fn snapshot(&self) -> ClientSnapshot {
         self.snapshot_rx.borrow().clone()
@@ -81,8 +91,11 @@ impl EngineHandle {
     ///
     /// # Errors
     /// Returns [`Error`] if parsing the `.torrent` fails or the engine has shut down.
-    pub async fn add_torrent_file(&self, path: impl AsRef<Path>) -> Result<InfoHash> {
-        let metadata = Metadata::from_file(path.as_ref())?;
+    pub async fn add_torrent_file(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<InfoHash> {
+        let metadata = Metadata::from_file_async(path.as_ref()).await?;
         self.add_metadata(metadata).await
     }
 
@@ -156,6 +169,7 @@ impl EngineHandle {
     }
 }
 
+/// Top-level `BitTorrent` multi-torrent engine entrypoint.
 pub struct Engine;
 
 impl Engine {
@@ -165,19 +179,7 @@ impl Engine {
     /// # Errors
     /// Returns [`Error::Io`] if binding both the configured port and ephemeral fallback port fails.
     pub async fn start(config: EngineConfig) -> Result<EngineHandle> {
-        let listener = match TcpListener::bind(("0.0.0.0", config.listen_port)).await {
-            Ok(l) => l,
-            Err(err) if config.listen_port != 0 => {
-                warn!(
-                    port = config.listen_port,
-                    error = %err,
-                    "requested listen port unavailable; falling back to ephemeral port"
-                );
-                TcpListener::bind(("0.0.0.0", 0)).await?
-            }
-            Err(err) => return Err(err.into()),
-        };
-
+        let listener = Self::bind_listener(config.listen_port).await?;
         let listen_port = listener.local_addr()?.port();
         info!(listen_port, output_dir = %config.output_dir.display(), "qbit engine listening");
 
@@ -191,6 +193,7 @@ impl Engine {
 
         let runtime = EngineRuntime {
             config,
+            peer_id: PeerId::generate(),
             listen_port,
             listener,
             cmd_rx,
@@ -206,10 +209,26 @@ impl Engine {
             listen_port,
         })
     }
+
+    async fn bind_listener(port: u16) -> Result<TcpListener> {
+        match TcpListener::bind(("0.0.0.0", port)).await {
+            Ok(l) => Ok(l),
+            Err(err) if port != 0 => {
+                warn!(
+                    port,
+                    error = %err,
+                    "requested listen port unavailable; falling back to ephemeral port"
+                );
+                Ok(TcpListener::bind(("0.0.0.0", 0)).await?)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
 }
 
 struct EngineRuntime {
     config: EngineConfig,
+    peer_id: PeerId,
     listen_port: u16,
     listener: TcpListener,
     cmd_rx: mpsc::Receiver<EngineCommand>,
@@ -220,65 +239,100 @@ struct EngineRuntime {
 
 impl EngineRuntime {
     async fn run(mut self) {
-        let (inbound_tx, mut inbound_rx) = mpsc::channel::<(InfoHash, Connection)>(32);
+        let (inbound_tx, mut inbound_rx) =
+            mpsc::channel::<(InfoHash, Connection)>(32);
         let mut snap_tick = tokio::time::interval(Duration::from_millis(250));
         snap_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
                 cmd = self.cmd_rx.recv() => {
-                    match cmd {
-                        Some(EngineCommand::AddTorrent { metadata, reply }) => {
-                            let res = self.add_torrent(*metadata).await;
-                            self.publish_snapshot();
-                            let _ = reply.send(res);
-                        }
-                        Some(EngineCommand::Pause { info_hash, reply }) => {
-                            let res = self.send_actor(&info_hash, ActorCommand::Pause).await;
-                            let _ = reply.send(res);
-                        }
-                        Some(EngineCommand::Resume { info_hash, reply }) => {
-                            let res = self.send_actor(&info_hash, ActorCommand::Resume).await;
-                            let _ = reply.send(res);
-                        }
-                        Some(EngineCommand::Recheck { info_hash, reply }) => {
-                            let res = self.send_actor(&info_hash, ActorCommand::Recheck).await;
-                            let _ = reply.send(res);
-                        }
-                        Some(EngineCommand::Shutdown { reply }) => {
-                            self.shutdown_all().await;
-                            let _ = reply.send(());
-                            break;
-                        }
-                        None => {
-                            self.shutdown_all().await;
-                            break;
-                        }
+                    if !self.handle_command(cmd).await {
+                        break;
                     }
                 }
                 accept_res = self.listener.accept() => {
                     if let Ok((sock, addr)) = accept_res {
                         let tx = inbound_tx.clone();
-                        tokio::spawn(async move {
-                            Self::handle_inbound(sock, addr, tx).await;
-                        });
+                        tokio::spawn(Self::handle_inbound(sock, addr, tx));
                     }
                 }
-                Some((info_hash, mut conn)) = inbound_rx.recv() => {
-                    if let Some(entry) = self.torrents.get(&info_hash) {
-                        let actor_tx = entry.cmd_tx.clone();
-                        tokio::spawn(async move {
-                            if conn.send_handshake(&Handshake::new(&info_hash)).await.is_ok() {
-                                let _ = actor_tx.send(ActorCommand::InboundPeer(conn)).await;
-                            }
-                        });
-                    }
+                Some((info_hash, conn)) = inbound_rx.recv() => {
+                    self.dispatch_inbound(info_hash, conn);
                 }
                 _ = snap_tick.tick() => {
-                    self.publish_snapshot();
+                    self.publish_snapshot(false);
                 }
             }
         }
+    }
+
+    async fn handle_command(&mut self, cmd: Option<EngineCommand>) -> bool {
+        match cmd {
+            Some(EngineCommand::AddTorrent { metadata, reply }) => {
+                let res = self.add_torrent(*metadata).await;
+                self.publish_snapshot(res.is_ok());
+                let _ = reply.send(res);
+                true
+            }
+            Some(EngineCommand::Pause { info_hash, reply }) => {
+                let _ = reply.send(
+                    self.send_actor(&info_hash, ActorCommand::Pause).await,
+                );
+                true
+            }
+            Some(EngineCommand::Resume { info_hash, reply }) => {
+                let _ = reply.send(
+                    self.send_actor(&info_hash, ActorCommand::Resume).await,
+                );
+                true
+            }
+            Some(EngineCommand::Recheck { info_hash, reply }) => {
+                let _ = reply.send(
+                    self.send_actor(&info_hash, ActorCommand::Recheck).await,
+                );
+                true
+            }
+            Some(EngineCommand::Shutdown { reply }) => {
+                self.shutdown_all().await;
+                let _ = reply.send(());
+                false
+            }
+            None => {
+                self.shutdown_all().await;
+                false
+            }
+        }
+    }
+
+    fn dispatch_inbound(&self, info_hash: InfoHash, mut conn: Connection) {
+        let Some(entry) = self.torrents.get(&info_hash) else {
+            return;
+        };
+        let actor_tx = entry.cmd_tx.clone();
+        let engine_peer_id = self.peer_id;
+        tokio::spawn(async move {
+            let (reply, rx) = oneshot::channel();
+            let can_accept = actor_tx
+                .send(ActorCommand::CanAcceptInbound {
+                    addr: conn.peer.socket_addr(),
+                    peer_id: conn.peer.id,
+                    reply,
+                })
+                .await
+                .is_ok()
+                && matches!(
+                    timeout(Duration::from_secs(2), rx).await,
+                    Ok(Ok(true))
+                );
+            if !can_accept {
+                return;
+            }
+            let hs = Handshake::with_peer_id(&info_hash, engine_peer_id);
+            if conn.send_handshake(&hs).await.is_ok() {
+                let _ = actor_tx.send(ActorCommand::InboundPeer(conn)).await;
+            }
+        });
     }
 
     async fn handle_inbound(
@@ -290,7 +344,8 @@ impl EngineRuntime {
             std::net::IpAddr::V4(v4) => v4,
             std::net::IpAddr::V6(_) => return,
         };
-        let mut conn = Connection::from_stream(Peer::new(ipv4, addr.port()), sock);
+        let mut conn =
+            Connection::from_stream(Peer::new(ipv4, addr.port()), sock);
         match conn.read_inbound_handshake().await {
             Ok((info_hash, _)) => {
                 let _ = tx.send((info_hash, conn)).await;
@@ -307,18 +362,21 @@ impl EngineRuntime {
         if self.torrents.contains_key(&info_hash) {
             return Err(Error::AlreadyExists(info_hash));
         }
-        let layout = FileLayout::build(&self.config.output_dir, &info)?.atomic();
-        let (state, loaded_from_disk) = State::load_status_for_info(&info).await?;
+        let layout =
+            FileLayout::build(&self.config.output_dir, &info)?.atomic();
+        let (state, loaded_from_disk) =
+            State::load_status_for_info(&info).await?;
 
-        let (cmd_tx, snap_rx, handle) = TorrentActor::spawn(
-            Arc::new(metadata),
+        let (cmd_tx, snap_rx, handle) = TorrentActor::spawn(TorrentActorArgs {
+            metadata: Arc::new(metadata),
             info,
             layout,
-            state,
+            initial_state: state,
             loaded_from_disk,
-            self.config.clone(),
-            self.listen_port,
-        );
+            config: self.config.clone(),
+            peer_id: self.peer_id,
+            listen_port: self.listen_port,
+        });
 
         self.torrents.insert(
             info_hash,
@@ -333,7 +391,11 @@ impl EngineRuntime {
         Ok(info_hash)
     }
 
-    async fn send_actor(&self, info_hash: &InfoHash, cmd: ActorCommand) -> Result<()> {
+    async fn send_actor(
+        &self,
+        info_hash: &InfoHash,
+        cmd: ActorCommand,
+    ) -> Result<()> {
         let entry = self
             .torrents
             .get(info_hash)
@@ -354,20 +416,20 @@ impl EngineRuntime {
         info!("qbit engine shut down cleanly");
     }
 
-    fn publish_snapshot(&self) {
-        let mut torrents = Vec::with_capacity(self.order.len());
-        let mut total_down_bps = 0u64;
-        let mut total_up_bps = 0u64;
-
-        for hash in &self.order {
-            if let Some(entry) = self.torrents.get(hash) {
-                let snap = entry.snap_rx.borrow().clone();
-                total_down_bps = total_down_bps.saturating_add(snap.down_rate_bps);
-                total_up_bps = total_up_bps.saturating_add(snap.up_rate_bps);
-                torrents.push(snap);
-            }
+    fn publish_snapshot(&mut self, force: bool) {
+        let had_exits = self.prune_exited_actors();
+        let any_changed = force
+            || had_exits
+            || self
+                .torrents
+                .values()
+                .any(|entry| entry.snap_rx.has_changed().unwrap_or(false));
+        if !any_changed {
+            return;
         }
 
+        let (torrents, total_down_bps, total_up_bps) =
+            self.collect_torrents_snapshot();
         let _ = self.snapshot_tx.send(ClientSnapshot {
             listen_port: self.listen_port,
             torrents,
@@ -375,9 +437,47 @@ impl EngineRuntime {
             total_up_bps,
         });
     }
+
+    fn prune_exited_actors(&mut self) -> bool {
+        let exited: Vec<InfoHash> = self
+            .torrents
+            .iter()
+            .filter(|(_, entry)| entry.handle.is_finished())
+            .map(|(hash, _)| *hash)
+            .collect();
+        if exited.is_empty() {
+            return false;
+        }
+        for hash in &exited {
+            warn!(%hash, "torrent actor exited unexpectedly; removing");
+            self.torrents.remove(hash);
+        }
+        self.order.retain(|h| !exited.contains(h));
+        true
+    }
+
+    fn collect_torrents_snapshot(
+        &mut self,
+    ) -> (Vec<TorrentSnapshot>, u64, u64) {
+        let mut torrents = Vec::with_capacity(self.order.len());
+        let mut total_down_bps = 0u64;
+        let mut total_up_bps = 0u64;
+
+        for hash in &self.order {
+            if let Some(entry) = self.torrents.get_mut(hash) {
+                let snap = entry.snap_rx.borrow_and_update().clone();
+                total_down_bps =
+                    total_down_bps.saturating_add(snap.down_rate_bps);
+                total_up_bps = total_up_bps.saturating_add(snap.up_rate_bps);
+                torrents.push(snap);
+            }
+        }
+        (torrents, total_down_bps, total_up_bps)
+    }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use std::{env, time::Duration};
 
@@ -393,9 +493,15 @@ mod tests {
 
     use super::*;
 
-    fn build_single_torrent_bytes(announce: &str, name: &str, piece_len: u32, data: &[u8]) -> Vec<u8> {
+    fn build_single_torrent_bytes(
+        announce: &str,
+        name: &str,
+        piece_len: u32,
+        data: &[u8],
+    ) -> Vec<u8> {
         let mut pieces = Vec::new();
-        for chunk in data.chunks(piece_len as usize) {
+        let chunk_size = usize::try_from(piece_len).unwrap();
+        for chunk in data.chunks(chunk_size) {
             pieces.extend_from_slice(&Sha1::digest(chunk));
         }
 
@@ -403,15 +509,21 @@ mod tests {
         let mut info = Vec::new();
         info.push(b'd');
         info.extend_from_slice(format!("6:lengthi{}e", data.len()).as_bytes());
-        info.extend_from_slice(format!("4:name{}:{}", name.len(), name).as_bytes());
-        info.extend_from_slice(format!("12:piece lengthi{}e", piece_len).as_bytes());
+        info.extend_from_slice(
+            format!("4:name{}:{}", name.len(), name).as_bytes(),
+        );
+        info.extend_from_slice(
+            format!("12:piece lengthi{piece_len}e").as_bytes(),
+        );
         info.extend_from_slice(format!("6:pieces{}:", pieces.len()).as_bytes());
         info.extend_from_slice(&pieces);
         info.push(b'e');
 
         let mut root = Vec::new();
         root.push(b'd');
-        root.extend_from_slice(format!("8:announce{}:{}", announce.len(), announce).as_bytes());
+        root.extend_from_slice(
+            format!("8:announce{}:{}", announce.len(), announce).as_bytes(),
+        );
         root.extend_from_slice(b"4:info");
         root.extend_from_slice(&info);
         root.push(b'e');
@@ -426,7 +538,9 @@ mod tests {
         let seeder_out = TempDir::new().unwrap();
         let leecher_out = TempDir::new().unwrap();
 
-        let payload: Vec<u8> = (0..40_000u32).map(|i| ((i * 13) % 251) as u8).collect();
+        let payload: Vec<u8> = (0..40_000u32)
+            .map(|i| u8::try_from((i * 13) % 251).unwrap())
+            .collect();
         let filename = "engine_test.bin";
 
         // Write file onto seeder's output_dir before starting seeder engine
@@ -481,31 +595,46 @@ mod tests {
         .expect("seeder did not enter Seeding state");
 
         // Local HTTP tracker serving compact peer pointing to seeder_engine's listener
+        let tracker_events =
+            Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let tracker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tracker_port = tracker_listener.local_addr().unwrap().port();
-        let tracker_task = tokio::spawn(async move {
-            let mut compact = Vec::with_capacity(6);
-            compact.extend_from_slice(&[127, 0, 0, 1]);
-            compact.extend_from_slice(&seeder_port.to_be_bytes());
-            let mut body = b"d8:intervali60e5:peers6:".to_vec();
-            body.extend_from_slice(&compact);
-            body.push(b'e');
+        let tracker_task = tokio::spawn({
+            let tracker_events = tracker_events.clone();
+            async move {
+                let mut compact = Vec::with_capacity(6);
+                compact.extend_from_slice(&[127, 0, 0, 1]);
+                compact.extend_from_slice(&seeder_port.to_be_bytes());
+                let mut body = b"d8:intervali60e5:peers6:".to_vec();
+                body.extend_from_slice(&compact);
+                body.push(b'e');
 
-            loop {
-                let Ok((mut sock, _)) = tracker_listener.accept().await else {
-                    break;
-                };
-                let body_clone = body.clone();
-                tokio::spawn(async move {
-                    let mut req_buf = [0u8; 2048];
-                    let _ = sock.read(&mut req_buf).await;
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body_clone.len()
-                    );
-                    let _ = sock.write_all(header.as_bytes()).await;
-                    let _ = sock.write_all(&body_clone).await;
-                });
+                loop {
+                    let Ok((mut sock, _)) = tracker_listener.accept().await
+                    else {
+                        break;
+                    };
+                    let body_clone = body.clone();
+                    let events_clone = tracker_events.clone();
+                    tokio::spawn(async move {
+                        let mut req_buf = [0u8; 2048];
+                        let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                        let req =
+                            String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                        if let Some(first_line) = req.lines().next() {
+                            events_clone
+                                .lock()
+                                .unwrap()
+                                .push(first_line.to_string());
+                        }
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body_clone.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(&body_clone).await;
+                    });
+                }
             }
         });
 
@@ -557,12 +686,27 @@ mod tests {
         .await
         .expect("leecher engine did not complete download");
 
-        let downloaded = fs::read(leecher_out.path().join(filename)).await.unwrap();
+        let downloaded =
+            fs::read(leecher_out.path().join(filename)).await.unwrap();
         assert_eq!(downloaded, payload);
 
         leecher_engine.shutdown().await;
         seeder_engine.shutdown().await;
         tracker_task.abort();
+
+        let recorded = tracker_events.lock().unwrap().clone();
+        assert!(
+            recorded.iter().any(|l| l.contains("event=started")),
+            "expected started announce in {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|l| l.contains("event=completed")),
+            "expected completed announce in {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|l| l.contains("event=stopped")),
+            "expected stopped announce in {recorded:?}"
+        );
 
         unsafe {
             match old_state {
@@ -574,13 +718,16 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn engine_recovers_dial_capacity_after_failed_peers_and_rejects_unknown_inbound() {
+    async fn engine_recovers_dial_capacity_after_failed_peers_and_rejects_unknown_inbound()
+     {
         let seeder_state_dir = TempDir::new().unwrap();
         let leecher_state_dir = TempDir::new().unwrap();
         let seeder_out = TempDir::new().unwrap();
         let leecher_out = TempDir::new().unwrap();
 
-        let payload: Vec<u8> = (0..16_384u32).map(|i| ((i * 3) % 251) as u8).collect();
+        let payload: Vec<u8> = (0..16_384u32)
+            .map(|i| u8::try_from((i * 3) % 251).unwrap())
+            .collect();
         let filename = "dial_recovery.bin";
         fs::write(seeder_out.path().join(filename), &payload)
             .await
@@ -614,9 +761,10 @@ mod tests {
         let seeder_port = seeder_engine.listen_port();
 
         // Unknown info_hash sent to seeder's inbound port must NOT receive a handshake reply.
-        let mut stray_sock = tokio::net::TcpStream::connect(("127.0.0.1", seeder_port))
-            .await
-            .unwrap();
+        let mut stray_sock =
+            tokio::net::TcpStream::connect(("127.0.0.1", seeder_port))
+                .await
+                .unwrap();
         let unknown_hs = Handshake::new(&InfoHash::from([0x99; 20]));
         stray_sock.write_all(unknown_hs.bytes()).await.unwrap();
         let mut reply_buf = [0u8; 68];
@@ -706,7 +854,8 @@ mod tests {
         .await
         .expect("leecher did not recover dial slots after dead peers");
 
-        let downloaded = fs::read(leecher_out.path().join(filename)).await.unwrap();
+        let downloaded =
+            fs::read(leecher_out.path().join(filename)).await.unwrap();
         assert_eq!(downloaded, payload);
 
         leecher_engine.shutdown().await;
