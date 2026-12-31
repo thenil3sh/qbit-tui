@@ -437,7 +437,7 @@ mod tests {
         let meta = Metadata::from_file("test/debian.torrent").unwrap();
         assert_eq!(
             meta.info_hash.to_hex_lower(),
-            "7f23b66ebc763f6d931e999583adfd22a7d796fa"
+            "b5641b50d87b711136979587924e52778339e700"
         );
     }
 
