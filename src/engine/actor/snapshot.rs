@@ -15,15 +15,16 @@ use crate::{
 impl TorrentActor {
     pub(super) fn publish_snapshot(&mut self) {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let metrics = self.choker.metrics_snapshot();
+        let metrics = self.swarm.metrics_snapshot();
+        let (base_down, base_up) = self.swarm.lifetime_bytes();
         let snap = Self::build_snapshot_from(
             &self.info,
             self.files_snapshot.clone(),
             &state,
             &self.status,
             &metrics,
-            self.total_downloaded_lifetime,
-            self.total_uploaded_lifetime,
+            base_down,
+            base_up,
         );
         drop(state);
         self.snapshot_dirty = false;
@@ -40,54 +41,9 @@ impl TorrentActor {
         base_up: u64,
     ) -> TorrentSnapshot {
         let num_pieces = info.num_pieces();
-        let cap = usize::try_from(num_pieces).unwrap_or(0);
-        let mut piece_states = Vec::with_capacity(cap);
-        for idx in 0..num_pieces {
-            let st = if state.have_piece(idx) {
-                PieceVisualState::Complete
-            } else if state.is_in_flight(idx) {
-                PieceVisualState::InFlight
-            } else {
-                PieceVisualState::Missing
-            };
-            piece_states.push(st);
-        }
-
-        let mut down_rate_bps = 0u64;
-        let mut up_rate_bps = 0u64;
-        let mut active_down = 0u64;
-        let mut active_up = 0u64;
-        let mut peers = Vec::with_capacity(metrics.len());
-
-        for m in metrics {
-            let d_rate = m.down_rate_bps();
-            let u_rate = m.up_rate_bps();
-            let d_bytes = m.downloaded_bytes();
-            let u_bytes = m.uploaded_bytes();
-            down_rate_bps = down_rate_bps.saturating_add(d_rate);
-            up_rate_bps = up_rate_bps.saturating_add(u_rate);
-            active_down = active_down.saturating_add(d_bytes);
-            active_up = active_up.saturating_add(u_bytes);
-
-            peers.push(PeerSnapshot {
-                addr: m.addr,
-                client: m.peer_id.map_or_else(
-                    || "-unknown-".to_string(),
-                    |id| id.display_prefix(),
-                ),
-                down_rate_bps: d_rate,
-                up_rate_bps: u_rate,
-                downloaded_bytes: d_bytes,
-                uploaded_bytes: u_bytes,
-                flags: m.flags(),
-            });
-        }
-
-        peers.sort_by(|a, b| {
-            b.down_rate_bps
-                .cmp(&a.down_rate_bps)
-                .then_with(|| a.addr.cmp(&b.addr))
-        });
+        let piece_states = collect_piece_states(num_pieces, state);
+        let (peers, down_rate_bps, up_rate_bps, active_down, active_up) =
+            collect_peer_snapshots(metrics);
 
         TorrentSnapshot {
             info_hash: info.info_hash,
@@ -106,4 +62,65 @@ impl TorrentActor {
             peers,
         }
     }
+}
+
+fn collect_piece_states(
+    num_pieces: u32,
+    state: &State,
+) -> Vec<PieceVisualState> {
+    let cap = usize::try_from(num_pieces).unwrap_or(0);
+    let mut piece_states = Vec::with_capacity(cap);
+    for idx in 0..num_pieces {
+        let st = if state.have_piece(idx) {
+            PieceVisualState::Complete
+        } else if state.is_in_flight(idx) {
+            PieceVisualState::InFlight
+        } else {
+            PieceVisualState::Missing
+        };
+        piece_states.push(st);
+    }
+    piece_states
+}
+
+fn collect_peer_snapshots(
+    metrics: &[Arc<PeerMetrics>],
+) -> (Vec<PeerSnapshot>, u64, u64, u64, u64) {
+    let mut down_rate_bps = 0u64;
+    let mut up_rate_bps = 0u64;
+    let mut active_down = 0u64;
+    let mut active_up = 0u64;
+    let mut peers = Vec::with_capacity(metrics.len());
+
+    for m in metrics {
+        let d_rate = m.down_rate_bps();
+        let u_rate = m.up_rate_bps();
+        let d_bytes = m.downloaded_bytes();
+        let u_bytes = m.uploaded_bytes();
+        down_rate_bps = down_rate_bps.saturating_add(d_rate);
+        up_rate_bps = up_rate_bps.saturating_add(u_rate);
+        active_down = active_down.saturating_add(d_bytes);
+        active_up = active_up.saturating_add(u_bytes);
+
+        peers.push(PeerSnapshot {
+            addr: m.addr,
+            client: m.peer_id.map_or_else(
+                || "-unknown-".to_string(),
+                |id| id.display_prefix(),
+            ),
+            down_rate_bps: d_rate,
+            up_rate_bps: u_rate,
+            downloaded_bytes: d_bytes,
+            uploaded_bytes: u_bytes,
+            flags: m.flags(),
+        });
+    }
+
+    peers.sort_by(|a, b| {
+        b.down_rate_bps
+            .cmp(&a.down_rate_bps)
+            .then_with(|| a.addr.cmp(&b.addr))
+    });
+
+    (peers, down_rate_bps, up_rate_bps, active_down, active_up)
 }

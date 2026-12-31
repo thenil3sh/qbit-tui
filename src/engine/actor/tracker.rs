@@ -1,114 +1,102 @@
 use std::{
-    sync::PoisonError,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use tokio::time::timeout;
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 use crate::{
-    engine::actor::TorrentActor,
-    tracker::{self, AnnounceParams, Response, TrackerEvent},
+    peer::Peer,
+    torrent::{InfoHash, Metadata},
+    tracker::{self, AnnounceParams, Response},
 };
-
-const EVENT_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) type TrackerOutcome = tracker::Result<Response>;
 
-impl TorrentActor {
-    fn build_announce_params(
-        &self,
-        event: Option<TrackerEvent>,
-    ) -> AnnounceParams {
-        let left = {
-            let state =
-                self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let remaining_pieces = state.num_pieces().saturating_sub(
-                u32::try_from(state.completed_pieces()).unwrap_or(u32::MAX),
-            );
-            drop(state);
-            u64::from(remaining_pieces)
-                .saturating_mul(u64::from(self.info.piece_length))
-                .min(self.info.total_length)
-        };
+const DEFAULT_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(300);
+const MIN_ANNOUNCE_INTERVAL_SECS: u64 = 60;
 
-        AnnounceParams {
-            info_hash: self.info.info_hash,
-            peer_id: self.peer_id,
-            port: self.listen_port,
-            uploaded: self.total_uploaded(),
-            downloaded: self.total_downloaded(),
-            left,
-            event,
-            numwant: u32::try_from(self.config.max_peers).unwrap_or(50),
+/// Owns periodic and event-driven tracker announce tasks and backoff intervals.
+pub(super) struct TrackerScheduler {
+    tasks: JoinSet<TrackerOutcome>,
+    next_announce_at: Instant,
+    announce_interval: Duration,
+}
+
+impl TrackerScheduler {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            next_announce_at: now,
+            announce_interval: DEFAULT_ANNOUNCE_INTERVAL,
         }
     }
 
-    pub(super) fn spawn_announce(&mut self, event: Option<TrackerEvent>) {
-        if self.metadata.tracker_urls().is_empty() {
-            self.next_announce_at = Instant::now() + Duration::from_secs(300);
+    pub(super) fn is_due(&self, now: Instant) -> bool {
+        now >= self.next_announce_at
+    }
+
+    pub(super) fn spawn_announce(
+        &mut self,
+        metadata: &Arc<Metadata>,
+        params: AnnounceParams,
+        is_event: bool,
+    ) {
+        if metadata.tracker_urls().is_empty() {
+            self.next_announce_at = Instant::now() + DEFAULT_ANNOUNCE_INTERVAL;
             return;
         }
-        if !self.tracker_tasks.is_empty() && event.is_none() {
+        if !self.tasks.is_empty() && !is_event {
             return;
         }
 
-        let metadata = self.metadata.clone();
-        let params = self.build_announce_params(event);
+        let metadata = metadata.clone();
         self.next_announce_at = Instant::now() + self.announce_interval;
-        self.tracker_tasks
+        self.tasks
             .spawn(async move { tracker::announce(&metadata, &params).await });
     }
 
-    pub(super) fn handle_tracker_outcome(&mut self, outcome: TrackerOutcome) {
+    pub(super) async fn next_outcome(&mut self) -> TrackerOutcome {
+        while let Some(res) = self.tasks.join_next().await {
+            if let Ok(outcome) = res {
+                return outcome;
+            }
+        }
+        std::future::pending().await
+    }
+
+    pub(super) fn handle_outcome(
+        &mut self,
+        outcome: TrackerOutcome,
+        info_hash: InfoHash,
+    ) -> Option<Vec<Peer>> {
         match outcome {
             Ok(resp) => {
                 let interval_secs =
                     u64::from(resp.min_interval.unwrap_or(resp.interval))
-                        .max(60);
+                        .max(MIN_ANNOUNCE_INTERVAL_SECS);
                 self.announce_interval = Duration::from_secs(interval_secs);
                 self.next_announce_at = Instant::now() + self.announce_interval;
                 info!(
-                    info_hash = %self.info.info_hash,
+                    %info_hash,
                     peers = resp.peers.len(),
                     interval_secs,
                     "tracker announce succeeded"
                 );
-                for peer in resp.peers {
-                    let addr = peer.socket_addr();
-                    if !self.active_addrs.contains(&addr)
-                        && !self.dialing_addrs.contains(&addr)
-                        && !self
-                            .candidate_peers
-                            .iter()
-                            .any(|p| p.socket_addr() == addr)
-                    {
-                        self.candidate_peers.push_back(peer);
-                    }
-                }
-                self.replenish_peers();
+                Some(resp.peers)
             }
             Err(err) => {
-                warn!(
-                    info_hash = %self.info.info_hash,
-                    error = %err,
-                    "tracker announce failed"
-                );
-                self.next_announce_at =
-                    Instant::now() + Duration::from_secs(60);
+                warn!(%info_hash, error = %err, "tracker announce failed");
+                self.next_announce_at = Instant::now()
+                    + Duration::from_secs(MIN_ANNOUNCE_INTERVAL_SECS);
+                None
             }
         }
     }
 
-    pub(super) async fn announce_event_bounded(&self, event: TrackerEvent) {
-        if self.metadata.tracker_urls().is_empty() {
-            return;
-        }
-        let params = self.build_announce_params(Some(event));
-        let _ = timeout(
-            EVENT_ANNOUNCE_TIMEOUT,
-            tracker::announce(&self.metadata, &params),
-        )
-        .await;
+    pub(super) async fn abort_all(&mut self) {
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
     }
 }

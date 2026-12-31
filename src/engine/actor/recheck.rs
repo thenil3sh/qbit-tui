@@ -32,51 +32,18 @@ impl TorrentActor {
             .spawn(async move { verify_pieces_on_disk(&info, &layout).await });
     }
 
+    pub(super) async fn abort_recheck(&mut self) {
+        self.recheck_tasks.abort_all();
+        while self.recheck_tasks.join_next().await.is_some() {}
+    }
+
     pub(super) async fn handle_recheck_outcome(
         &mut self,
         outcome: RecheckOutcome,
     ) {
         match outcome {
             Ok((summary, bitfield)) => {
-                let (bytes_res, complete) = {
-                    let mut guard = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    guard.apply_verified_bitfield(bitfield);
-                    let complete = guard.is_complete();
-                    let bytes = guard.to_bytes();
-                    drop(guard);
-                    (bytes, complete)
-                };
-                {
-                    let mut picker = self
-                        .picker
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    *picker = PiecePicker::new(self.info.num_pieces());
-                }
-                self.announced_completed = complete;
-
-                if let Ok(bytes) = bytes_res {
-                    let _ =
-                        State::save_bytes(&self.info.info_hash, &bytes).await;
-                }
-                info!(
-                    info_hash = %self.info.info_hash,
-                    verified = summary.verified_pieces,
-                    total = summary.total_pieces,
-                    "disk verification finished"
-                );
-                if complete
-                    && let Err(err) = finalize_layout(&self.layout).await
-                {
-                    warn!(
-                        info_hash = %self.info.info_hash,
-                        error = %err,
-                        "failed finalizing verified files"
-                    );
-                }
+                self.apply_verified_bitfield(summary, bitfield).await;
             }
             Err(err) => {
                 warn!(
@@ -87,25 +54,61 @@ impl TorrentActor {
             }
         }
 
-        let complete = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_complete();
-        if complete && self.config.no_seed {
-            self.status = TorrentStatus::Completed;
-        } else if self.post_recheck == PostRecheck::Resume {
-            self.status = if complete {
-                TorrentStatus::Seeding
-            } else {
-                TorrentStatus::Downloading
-            };
-            self.start_swarm();
+        if self.post_recheck == PostRecheck::Resume {
+            self.activate_from_state();
         } else {
-            self.status = TorrentStatus::Paused;
+            let complete = self
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_complete();
+            self.status = if complete && self.config.no_seed {
+                TorrentStatus::Completed
+            } else {
+                TorrentStatus::Paused
+            };
         }
         self.post_recheck = PostRecheck::Pause;
         self.snapshot_dirty = true;
         self.publish_snapshot();
+    }
+
+    async fn apply_verified_bitfield(
+        &mut self,
+        summary: VerifySummary,
+        bitfield: Bitfield,
+    ) {
+        let (bytes_res, complete) = {
+            let mut guard =
+                self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.apply_verified_bitfield(bitfield);
+            let complete = guard.is_complete();
+            let bytes = guard.to_bytes();
+            drop(guard);
+            (bytes, complete)
+        };
+        {
+            let mut picker =
+                self.picker.lock().unwrap_or_else(PoisonError::into_inner);
+            *picker = PiecePicker::new(self.info.num_pieces());
+        }
+        self.announced_completed = complete;
+
+        if let Ok(bytes) = bytes_res {
+            let _ = State::save_bytes(&self.info.info_hash, &bytes).await;
+        }
+        info!(
+            info_hash = %self.info.info_hash,
+            verified = summary.verified_pieces,
+            total = summary.total_pieces,
+            "disk verification finished"
+        );
+        if complete && let Err(err) = finalize_layout(&self.layout).await {
+            warn!(
+                info_hash = %self.info.info_hash,
+                error = %err,
+                "failed finalizing verified files"
+            );
+        }
     }
 }

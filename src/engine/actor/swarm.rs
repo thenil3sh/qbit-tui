@@ -1,28 +1,34 @@
 use std::{
+    collections::HashMap,
     net::SocketAddr,
-    sync::PoisonError,
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use tokio::{
-    sync::watch,
-    task::{Id as TaskId, JoinError},
+    sync::{broadcast, watch},
+    task::{Id as TaskId, JoinError, JoinHandle, JoinSet},
     time::timeout,
 };
 use tracing::{debug, warn};
 
 use crate::{
-    engine::actor::TorrentActor,
+    engine::actor::pool::PeerPool,
     peer::{
-        self, Connection, CoordinatorHandles, Handshake, PeerSession,
-        SessionContext, id::Id as PeerId,
+        self, Connection, CoordinatorHandles, Handshake, Peer, PeerSession,
+        SessionContext,
+        choking::{ChokeCoordinator, PeerMetrics},
+        id::Id as PeerId,
     },
-    torrent::{Committer, PiecePicker, State},
-    tracker::TrackerEvent,
+    torrent::{
+        CommitEvent, Committer, CommitterHandle, FileLayout, InfoHash,
+        PiecePicker, State, info::NormalisedInfo,
+    },
 };
 
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const PEER_COOLDOWN: Duration = Duration::from_secs(60);
+const SESSION_COOLDOWN: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_DIALS: usize = 8;
 
 pub(super) struct ActiveSessionOutcome {
@@ -36,45 +42,152 @@ pub(super) enum DialOutcome {
     Failed(SocketAddr),
 }
 
-impl TorrentActor {
-    pub(super) fn start_swarm(&mut self) {
-        if self.committer_handle.is_none() {
-            let (mut committer, committer_client) = Committer::new(
-                self.state.clone(),
-                self.info.info_hash,
-                self.info.clone(),
-                self.layout.clone(),
-            );
-            let rx = committer_client.subscribe();
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+pub(super) enum SwarmEvent {
+    Dial(DialOutcome),
+    SessionExit(Result<(TaskId, ActiveSessionOutcome), JoinError>),
+    Commit(Result<CommitEvent, broadcast::error::RecvError>),
+}
 
-            let handle = tokio::spawn(async move {
-                if let Err(err) = committer.run_with_shutdown(shutdown_rx).await
-                {
-                    warn!(error = %err, "committer stopped with error");
-                }
-            });
+#[derive(Clone, Copy)]
+pub(super) struct SwarmSessionContext<'a> {
+    pub(super) info: &'a Arc<NormalisedInfo>,
+    pub(super) layout: &'a Arc<FileLayout>,
+    pub(super) state: &'a Arc<Mutex<State>>,
+    pub(super) picker: &'a Arc<Mutex<PiecePicker>>,
+    pub(super) max_peers: usize,
+    pub(super) own_peer_id: PeerId,
+}
 
-            self.committer_client = Some(committer_client);
-            self.committer_shutdown_tx = Some(shutdown_tx);
-            self.committer_handle = Some(handle);
-            self.commit_rx = Some(rx);
-        }
+/// Owns the single-writer [`Committer`] task, shutdown channel, and event subscription.
+#[derive(Default)]
+pub(super) struct CommitterSupervisor {
+    client: Option<CommitterHandle>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    handle: Option<JoinHandle<()>>,
+    commit_rx: Option<broadcast::Receiver<CommitEvent>>,
+}
 
-        self.spawn_announce(Some(TrackerEvent::Started));
-        self.replenish_peers();
+impl CommitterSupervisor {
+    pub(super) const fn is_active(&self) -> bool {
+        self.handle.is_some()
     }
 
-    pub(super) async fn stop_swarm(&mut self, send_stopped: bool) {
-        let was_active = self.committer_handle.is_some();
+    pub(super) const fn client(&self) -> Option<&CommitterHandle> {
+        self.client.as_ref()
+    }
 
-        self.tracker_tasks.abort_all();
-        while self.tracker_tasks.join_next().await.is_some() {}
+    pub(super) fn ensure_started(
+        &mut self,
+        state: &Arc<Mutex<State>>,
+        info_hash: InfoHash,
+        info: &Arc<NormalisedInfo>,
+        layout: &Arc<FileLayout>,
+    ) {
+        if self.handle.is_some() {
+            return;
+        }
+        let (mut committer, committer_client) = Committer::new(
+            state.clone(),
+            info_hash,
+            info.clone(),
+            layout.clone(),
+        );
+        let rx = committer_client.subscribe();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let handle = tokio::spawn(async move {
+            if let Err(err) = committer.run_with_shutdown(shutdown_rx).await {
+                warn!(error = %err, "committer stopped with error");
+            }
+        });
+
+        self.client = Some(committer_client);
+        self.shutdown_tx = Some(shutdown_tx);
+        self.handle = Some(handle);
+        self.commit_rx = Some(rx);
+    }
+
+    pub(super) async fn recv_event(
+        &mut self,
+    ) -> Result<CommitEvent, broadcast::error::RecvError> {
+        match self.commit_rx.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(super) fn clear_event_rx(&mut self) {
+        self.commit_rx = None;
+    }
+
+    pub(super) async fn stop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.client = None;
+        self.commit_rx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// Owns active peer sessions, outbound dials, peer address pool, choking coordinator,
+/// lifetime swarm byte counters, and the piece [`CommitterSupervisor`].
+pub(super) struct Swarm {
+    peers: PeerPool,
+    choker: ChokeCoordinator,
+    committer: CommitterSupervisor,
+    dial_tasks: JoinSet<DialOutcome>,
+    session_tasks: JoinSet<ActiveSessionOutcome>,
+    session_registry: HashMap<TaskId, (u64, SocketAddr)>,
+    total_downloaded_lifetime: u64,
+    total_uploaded_lifetime: u64,
+}
+
+impl Swarm {
+    pub(super) fn new(max_unchoked: usize) -> Self {
+        Self {
+            peers: PeerPool::default(),
+            choker: ChokeCoordinator::new(max_unchoked),
+            committer: CommitterSupervisor::default(),
+            dial_tasks: JoinSet::new(),
+            session_tasks: JoinSet::new(),
+            session_registry: HashMap::new(),
+            total_downloaded_lifetime: 0,
+            total_uploaded_lifetime: 0,
+        }
+    }
+
+    pub(super) fn start(&mut self, ctx: SwarmSessionContext<'_>) {
+        self.committer.ensure_started(
+            ctx.state,
+            ctx.info.info_hash,
+            ctx.info,
+            ctx.layout,
+        );
+        self.replenish_peers(
+            ctx.max_peers,
+            ctx.info.info_hash,
+            ctx.own_peer_id,
+        );
+    }
+
+    pub(super) async fn stop(&mut self) -> bool {
+        let was_active = self.committer.is_active();
+        self.abort_dials().await;
+        self.shutdown_sessions().await;
+        self.peers.clear_in_progress();
+        self.committer.stop().await;
+        was_active
+    }
+
+    pub(super) async fn abort_dials(&mut self) {
         self.dial_tasks.abort_all();
         while self.dial_tasks.join_next().await.is_some() {}
-        self.dialing_addrs.clear();
+    }
 
+    async fn shutdown_sessions(&mut self) {
         self.choker.shutdown_all().await;
         // Wait briefly for peer loops to exit gracefully before aborting remaining sockets.
         let _ = timeout(Duration::from_secs(2), async {
@@ -89,69 +202,82 @@ impl TorrentActor {
             self.handle_session_exit(res);
         }
         self.session_registry.clear();
-        self.active_addrs.clear();
+    }
 
-        {
-            let mut picker =
-                self.picker.lock().unwrap_or_else(PoisonError::into_inner);
-            *picker = PiecePicker::new(self.info.num_pieces());
-        }
-
-        if let Some(tx) = self.committer_shutdown_tx.take() {
-            let _ = tx.send(true);
-        }
-        self.committer_client = None;
-        self.commit_rx = None;
-        if let Some(handle) = self.committer_handle.take() {
-            let _ = handle.await;
-        }
-
-        let state_bytes = {
-            let mut state =
-                self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.clear_in_flight();
-            state.clear_pending_commits();
-            let res = was_active.then(|| state.to_bytes());
-            drop(state);
-            res
-        };
-        if let Some(bytes_res) = state_bytes {
-            match bytes_res {
-                Ok(bytes) => {
-                    if let Err(err) =
-                        State::save_bytes(&self.info.info_hash, &bytes).await
-                    {
-                        warn!(
-                            info_hash = %self.info.info_hash,
-                            error = %err,
-                            "failed saving state on stop"
-                        );
+    pub(super) async fn next_event(&mut self) -> SwarmEvent {
+        loop {
+            tokio::select! {
+                Some(res) = self.dial_tasks.join_next(), if !self.dial_tasks.is_empty() => {
+                    if let Ok(outcome) = res {
+                        return SwarmEvent::Dial(outcome);
                     }
                 }
-                Err(err) => {
-                    warn!(
-                        info_hash = %self.info.info_hash,
-                        error = %err,
-                        "failed serializing state on stop"
-                    );
+                Some(res) = self.session_tasks.join_next_with_id(), if !self.session_tasks.is_empty() => {
+                    return SwarmEvent::SessionExit(res);
+                }
+                commit_ev = self.committer.recv_event() => {
+                    return SwarmEvent::Commit(commit_ev);
                 }
             }
-        }
-
-        if was_active && send_stopped {
-            self.announce_event_bounded(TrackerEvent::Stopped).await;
         }
     }
 
-    pub(super) fn handle_dial_outcome(&mut self, outcome: DialOutcome) {
+    pub(super) fn clear_commit_rx(&mut self) {
+        self.committer.clear_event_rx();
+    }
+
+    pub(super) fn enqueue_peers(&mut self, peers: Vec<Peer>) {
+        self.peers.enqueue_unique(peers);
+    }
+
+    pub(super) fn replenish_peers(
+        &mut self,
+        max_peers: usize,
+        info_hash: InfoHash,
+        own_peer_id: PeerId,
+    ) {
+        while let Some(peer) =
+            self.peers.pop_dialable(max_peers, MAX_CONCURRENT_DIALS)
+        {
+            self.spawn_dial(peer, info_hash, own_peer_id);
+        }
+    }
+
+    fn spawn_dial(
+        &mut self,
+        peer: Peer,
+        info_hash: InfoHash,
+        own_peer_id: PeerId,
+    ) {
+        let addr = peer.socket_addr();
+        self.dial_tasks.spawn(async move {
+            let handshake = Handshake::with_peer_id(&info_hash, own_peer_id);
+            match timeout(PEER_CONNECT_TIMEOUT, async {
+                let mut conn = peer.connect().await?;
+                conn.handshake(handshake).await?;
+                Ok::<Connection, std::io::Error>(conn)
+            })
+            .await
+            {
+                Ok(Ok(conn)) => DialOutcome::Connected(conn),
+                _ => DialOutcome::Failed(addr),
+            }
+        });
+    }
+
+    pub(super) fn handle_dial_outcome(
+        &mut self,
+        outcome: DialOutcome,
+        ctx: SwarmSessionContext<'_>,
+    ) -> bool {
         match outcome {
             DialOutcome::Connected(conn) => {
-                self.dialing_addrs.remove(&conn.peer.socket_addr());
-                self.attach_connection(conn);
+                self.peers.mark_dial_connected(&conn.peer.socket_addr());
+                self.attach_connection(conn, ctx)
             }
             DialOutcome::Failed(addr) => {
-                self.dialing_addrs.remove(&addr);
-                self.cooldowns.insert(addr, Instant::now() + PEER_COOLDOWN);
+                self.peers.mark_dial_failed(&addr, PEER_COOLDOWN);
+                false
             }
         }
     }
@@ -163,10 +289,10 @@ impl TorrentActor {
         match res {
             Ok((task_id, outcome)) => {
                 self.session_registry.remove(&task_id);
-                self.unregister_session(outcome.session_id, outcome.addr);
-                self.cooldowns.insert(
+                self.unregister_session(
+                    outcome.session_id,
                     outcome.addr,
-                    Instant::now() + Duration::from_secs(15),
+                    Some(SESSION_COOLDOWN),
                 );
                 if let Err(err) = outcome.result {
                     debug!(peer = %outcome.addr, error = %err, "peer session ended");
@@ -176,14 +302,18 @@ impl TorrentActor {
                 if let Some((session_id, addr)) =
                     self.session_registry.remove(&join_err.id())
                 {
-                    self.unregister_session(session_id, addr);
+                    self.unregister_session(session_id, addr, None);
                 }
             }
         }
-        self.snapshot_dirty = true;
     }
 
-    fn unregister_session(&mut self, session_id: u64, addr: SocketAddr) {
+    fn unregister_session(
+        &mut self,
+        session_id: u64,
+        addr: SocketAddr,
+        cooldown: Option<Duration>,
+    ) {
         if let Some(metrics) = self.choker.unregister(session_id) {
             self.total_downloaded_lifetime = self
                 .total_downloaded_lifetime
@@ -192,117 +322,64 @@ impl TorrentActor {
                 .total_uploaded_lifetime
                 .saturating_add(metrics.uploaded_bytes());
         }
-        self.active_addrs.remove(&addr);
+        self.peers.remove_active(&addr, cooldown);
     }
 
-    pub(super) fn replenish_peers(&mut self) {
-        let now = Instant::now();
-        self.cooldowns.retain(|_, until| *until > now);
-
-        let mut remaining = self.candidate_peers.len();
-        while remaining > 0
-            && self.active_addrs.len() + self.dialing_addrs.len()
-                < self.config.max_peers
-            && self.dialing_addrs.len() < MAX_CONCURRENT_DIALS
-        {
-            remaining -= 1;
-            let Some(peer) = self.candidate_peers.pop_front() else {
-                break;
-            };
-            let addr = peer.socket_addr();
-            if addr.port() == 0
-                || self.active_addrs.contains(&addr)
-                || self.dialing_addrs.contains(&addr)
-            {
-                continue;
-            }
-            if self.cooldowns.contains_key(&addr) {
-                self.candidate_peers.push_back(peer);
-                continue;
-            }
-
-            self.dialing_addrs.insert(addr);
-            let info_hash = self.info.info_hash;
-            let peer_id = self.peer_id;
-            self.dial_tasks.spawn(async move {
-                let handshake = Handshake::with_peer_id(&info_hash, peer_id);
-                match timeout(PEER_CONNECT_TIMEOUT, async {
-                    let mut conn = peer.connect().await?;
-                    conn.handshake(handshake).await?;
-                    Ok::<Connection, std::io::Error>(conn)
-                })
-                .await
-                {
-                    Ok(Ok(conn)) => DialOutcome::Connected(conn),
-                    _ => DialOutcome::Failed(addr),
-                }
-            });
-        }
-    }
-
-    pub(super) fn can_accept_inbound(
+    pub(super) fn can_accept_peer(
         &self,
         addr: SocketAddr,
         peer_id: Option<PeerId>,
+        max_peers: usize,
+        own_peer_id: PeerId,
     ) -> bool {
-        if !matches!(
-            self.status,
-            crate::engine::snapshot::TorrentStatus::Downloading
-                | crate::engine::snapshot::TorrentStatus::Seeding
-        ) {
-            return false;
-        }
-        if self.active_addrs.len() + self.dialing_addrs.len()
-            >= self.config.max_peers
+        if self.peers.total_slots() >= max_peers
+            || self.peers.contains_active(&addr)
         {
             return false;
         }
-        if self.active_addrs.contains(&addr) {
+        if let Some(pid) = peer_id
+            && (pid == own_peer_id || self.choker.has_peer_id(pid))
+        {
             return false;
-        }
-        if let Some(pid) = peer_id {
-            if pid == self.peer_id {
-                return false;
-            }
-            if self
-                .choker
-                .metrics_snapshot()
-                .iter()
-                .any(|m| m.peer_id == Some(pid))
-            {
-                return false;
-            }
         }
         true
     }
 
-    pub(super) fn attach_connection(&mut self, conn: Connection) {
-        let Some(client) = self.committer_client.as_ref() else {
-            return;
+    pub(super) fn attach_connection(
+        &mut self,
+        conn: Connection,
+        ctx: SwarmSessionContext<'_>,
+    ) -> bool {
+        let Some(client) = self.committer.client() else {
+            return false;
         };
+        let addr = conn.peer.socket_addr();
+        if !self.can_accept_peer(
+            addr,
+            conn.peer.id,
+            ctx.max_peers,
+            ctx.own_peer_id,
+        ) {
+            return false;
+        }
+
         let commit_tx = client.sender();
         let commit_rx = client.subscribe();
-
-        let addr = conn.peer.socket_addr();
-        if !self.can_accept_inbound(addr, conn.peer.id) {
-            return;
-        }
-        self.active_addrs.insert(addr);
-        self.snapshot_dirty = true;
+        self.peers.mark_inbound_active(addr);
 
         let (session_id, metrics, cmd_rx) =
             self.choker.register(addr, conn.peer.id);
         let mut session = PeerSession::with_coordinator(
             conn,
             SessionContext {
-                torrent_info: self.info.clone(),
-                file_layout: self.layout.clone(),
-                state: self.state.clone(),
+                torrent_info: ctx.info.clone(),
+                file_layout: ctx.layout.clone(),
+                state: ctx.state.clone(),
                 commit_tx,
                 commit_rx,
             },
             CoordinatorHandles {
-                picker: self.picker.clone(),
+                picker: ctx.picker.clone(),
                 metrics,
                 cmd_rx,
             },
@@ -318,5 +395,65 @@ impl TorrentActor {
         });
         self.session_registry
             .insert(abort_handle.id(), (session_id, addr));
+        true
+    }
+
+    pub(super) fn sample_rates(&self, elapsed: Duration) {
+        self.choker.sample_rates(elapsed);
+    }
+
+    pub(super) fn evaluate_choking(
+        &mut self,
+        is_seeding: bool,
+        advance_round: bool,
+    ) {
+        self.choker.evaluate(is_seeding, advance_round);
+    }
+
+    pub(super) fn evaluate_idle_choking(&mut self, is_seeding: bool) {
+        if self.choker.has_idle_interested_slots() {
+            self.choker.evaluate(is_seeding, false);
+        }
+    }
+
+    pub(super) fn broadcast_cancel(&self, piece_index: u32) {
+        self.choker.broadcast_cancel(piece_index);
+    }
+
+    pub(super) fn has_active_peers(&self) -> bool {
+        self.peers.has_active_peers()
+    }
+
+    pub(super) fn metrics_snapshot(&self) -> Vec<Arc<PeerMetrics>> {
+        self.choker.metrics_snapshot()
+    }
+
+    pub(super) fn total_downloaded(&self) -> u64 {
+        let (active_down, _) = self.choker.total_active_bytes();
+        self.total_downloaded_lifetime.saturating_add(active_down)
+    }
+
+    pub(super) fn total_uploaded(&self) -> u64 {
+        let (_, active_up) = self.choker.total_active_bytes();
+        self.total_uploaded_lifetime.saturating_add(active_up)
+    }
+
+    pub(super) const fn lifetime_bytes(&self) -> (u64, u64) {
+        (self.total_downloaded_lifetime, self.total_uploaded_lifetime)
+    }
+
+    #[cfg(test)]
+    pub(super) const fn peers_mut_for_test(&mut self) -> &mut PeerPool {
+        &mut self.peers
+    }
+
+    #[cfg(test)]
+    pub(super) fn register_peer_for_test(
+        &mut self,
+        addr: SocketAddr,
+        peer_id: Option<PeerId>,
+    ) {
+        let _ = self.choker.register(addr, peer_id);
+        self.peers.mark_inbound_active(addr);
     }
 }

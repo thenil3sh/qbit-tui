@@ -1,20 +1,19 @@
+mod pool;
 mod recheck;
 mod snapshot;
 mod swarm;
 mod tracker;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use tokio::{
-    fs,
     sync::{broadcast, mpsc, oneshot, watch},
-    task::{Id as TaskId, JoinHandle, JoinSet},
-    time::MissedTickBehavior,
+    task::{JoinHandle, JoinSet},
+    time::{MissedTickBehavior, timeout},
 };
 use tracing::{info, warn};
 
@@ -23,17 +22,19 @@ use crate::{
         EngineConfig,
         snapshot::{FileSnapshot, TorrentSnapshot, TorrentStatus},
     },
-    peer::{Connection, Peer, choking::ChokeCoordinator, id::Id as PeerId},
+    peer::{Connection, id::Id as PeerId},
     torrent::{
-        CommitEvent, CommitterHandle, FileLayout, Metadata, PiecePicker, State,
-        info::NormalisedInfo,
+        CommitEvent, FileLayout, Metadata, PiecePicker, State,
+        info::NormalisedInfo, storage::any_file_exists,
     },
-    tracker::TrackerEvent,
+    tracker::{self as tracker_client, AnnounceParams, TrackerEvent},
 };
 
 use recheck::{PostRecheck, RecheckOutcome};
-use swarm::{ActiveSessionOutcome, DialOutcome};
-use tracker::TrackerOutcome;
+use swarm::{Swarm, SwarmEvent, SwarmSessionContext};
+use tracker::TrackerScheduler;
+
+const EVENT_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub enum ActorCommand {
     Pause,
@@ -75,29 +76,12 @@ pub struct TorrentActor {
     files_snapshot: Arc<[FileSnapshot]>,
 
     status: TorrentStatus,
-    choker: ChokeCoordinator,
-    active_addrs: HashSet<SocketAddr>,
-    dialing_addrs: HashSet<SocketAddr>,
-    candidate_peers: VecDeque<Peer>,
-    cooldowns: HashMap<SocketAddr, Instant>,
-
-    committer_client: Option<CommitterHandle>,
-    committer_shutdown_tx: Option<watch::Sender<bool>>,
-    committer_handle: Option<JoinHandle<()>>,
-    commit_rx: Option<broadcast::Receiver<CommitEvent>>,
-
-    session_tasks: JoinSet<ActiveSessionOutcome>,
-    session_registry: HashMap<TaskId, (u64, SocketAddr)>,
-    dial_tasks: JoinSet<DialOutcome>,
-    tracker_tasks: JoinSet<TrackerOutcome>,
+    swarm: Swarm,
+    tracker: TrackerScheduler,
     recheck_tasks: JoinSet<RecheckOutcome>,
     post_recheck: PostRecheck,
 
-    total_downloaded_lifetime: u64,
-    total_uploaded_lifetime: u64,
     announced_completed: bool,
-    next_announce_at: Instant,
-    announce_interval: Duration,
     last_rate_sample: Instant,
     snapshot_dirty: bool,
 }
@@ -111,17 +95,7 @@ impl TorrentActor {
         JoinHandle<()>,
     ) {
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
-        let files_snapshot: Arc<[FileSnapshot]> = args
-            .layout
-            .files()
-            .iter()
-            .map(|f| FileSnapshot {
-                path: f.final_path.clone(),
-                length: f.length,
-            })
-            .collect::<Vec<_>>()
-            .into();
-
+        let files_snapshot = build_files_snapshot(&args.layout);
         let initial_snap = Self::build_snapshot_from(
             &args.info,
             files_snapshot.clone(),
@@ -132,16 +106,27 @@ impl TorrentActor {
             0,
         );
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snap);
+        let actor = Self::new(args, cmd_rx, snapshot_tx, files_snapshot);
+        let handle = tokio::spawn(actor.run());
+        (cmd_tx, snapshot_rx, handle)
+    }
 
+    fn new(
+        args: TorrentActorArgs,
+        cmd_rx: mpsc::Receiver<ActorCommand>,
+        snapshot_tx: watch::Sender<TorrentSnapshot>,
+        files_snapshot: Arc<[FileSnapshot]>,
+    ) -> Self {
         let num_pieces = args.info.num_pieces();
         let now = Instant::now();
-        let actor = Self {
+        Self {
             metadata: args.metadata,
             info: args.info,
             layout: args.layout,
             state: Arc::new(Mutex::new(args.initial_state)),
             picker: Arc::new(Mutex::new(PiecePicker::new(num_pieces))),
-            choker: ChokeCoordinator::new(args.config.max_unchoked),
+            swarm: Swarm::new(args.config.max_unchoked),
+            tracker: TrackerScheduler::new(now),
             config: args.config,
             peer_id: args.peer_id,
             listen_port: args.listen_port,
@@ -150,70 +135,43 @@ impl TorrentActor {
             snapshot_tx,
             files_snapshot,
             status: TorrentStatus::Checking,
-            active_addrs: HashSet::new(),
-            dialing_addrs: HashSet::new(),
-            candidate_peers: VecDeque::new(),
-            cooldowns: HashMap::new(),
-            committer_client: None,
-            committer_shutdown_tx: None,
-            committer_handle: None,
-            commit_rx: None,
-            session_tasks: JoinSet::new(),
-            session_registry: HashMap::new(),
-            dial_tasks: JoinSet::new(),
-            tracker_tasks: JoinSet::new(),
             recheck_tasks: JoinSet::new(),
             post_recheck: PostRecheck::Pause,
-            total_downloaded_lifetime: 0,
-            total_uploaded_lifetime: 0,
             announced_completed: false,
-            next_announce_at: now,
-            announce_interval: Duration::from_secs(300),
             last_rate_sample: now,
             snapshot_dirty: true,
-        };
-
-        let handle = tokio::spawn(actor.run());
-        (cmd_tx, snapshot_rx, handle)
+        }
     }
 
-    async fn any_file_on_disk(&self) -> bool {
-        for f in self.layout.files() {
-            if fs::try_exists(&f.final_path).await.unwrap_or(false)
-                || fs::try_exists(&f.part_path).await.unwrap_or(false)
-            {
-                return true;
+    const fn is_active(&self) -> bool {
+        matches!(
+            self.status,
+            TorrentStatus::Downloading | TorrentStatus::Seeding
+        )
+    }
+
+    pub(super) fn activate_from_state(&mut self) {
+        let is_complete = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_complete();
+        if is_complete {
+            self.announced_completed = true;
+            if self.config.no_seed {
+                self.status = TorrentStatus::Completed;
+            } else {
+                self.status = TorrentStatus::Seeding;
+                self.start_swarm();
             }
+        } else {
+            self.status = TorrentStatus::Downloading;
+            self.start_swarm();
         }
-        false
     }
 
     async fn run(mut self) {
-        let any_on_disk = self.any_file_on_disk().await;
-        if self.config.recheck_on_start
-            || (!self.loaded_from_disk && any_on_disk)
-        {
-            self.start_recheck(PostRecheck::Resume);
-        } else {
-            let is_complete = self
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_complete();
-            if is_complete {
-                self.announced_completed = true;
-                if self.config.no_seed {
-                    self.status = TorrentStatus::Completed;
-                } else {
-                    self.status = TorrentStatus::Seeding;
-                    self.start_swarm();
-                }
-            } else {
-                self.status = TorrentStatus::Downloading;
-                self.start_swarm();
-            }
-            self.publish_snapshot();
-        }
+        self.initialize_startup().await;
 
         let mut fast_tick = tokio::time::interval(Duration::from_secs(1));
         fast_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -228,104 +186,76 @@ impl TorrentActor {
                         break;
                     }
                 }
-                Some(res) = self.dial_tasks.join_next(), if !self.dial_tasks.is_empty() => {
-                    if let Ok(outcome) = res {
-                        self.handle_dial_outcome(outcome);
-                    }
+                swarm_ev = self.swarm.next_event() => {
+                    self.handle_swarm_event(swarm_ev).await;
                 }
-                Some(res) = self.session_tasks.join_next_with_id(), if !self.session_tasks.is_empty() => {
-                    self.handle_session_exit(res);
-                }
-                Some(res) = self.tracker_tasks.join_next(), if !self.tracker_tasks.is_empty() => {
-                    if let Ok(outcome) = res {
-                        self.handle_tracker_outcome(outcome);
-                    }
+                outcome = self.tracker.next_outcome() => {
+                    self.on_tracker_outcome(outcome);
                 }
                 Some(res) = self.recheck_tasks.join_next(), if !self.recheck_tasks.is_empty() => {
                     if let Ok(outcome) = res {
                         self.handle_recheck_outcome(outcome).await;
                     }
                 }
-                commit_ev = async {
-                    match self.commit_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    self.handle_commit_event(commit_ev).await;
-                }
                 _ = fast_tick.tick() => {
                     self.on_fast_tick().await;
                 }
                 _ = choke_tick.tick() => {
-                    if matches!(
-                        self.status,
-                        TorrentStatus::Downloading | TorrentStatus::Seeding
-                    ) {
-                        let is_seeding = self.status == TorrentStatus::Seeding;
-                        self.choker.evaluate(is_seeding, true);
-                    }
+                    self.on_choke_tick();
                 }
             }
+        }
+    }
+
+    async fn handle_swarm_event(&mut self, event: SwarmEvent) {
+        match event {
+            SwarmEvent::Dial(outcome) => {
+                let ctx = SwarmSessionContext {
+                    info: &self.info,
+                    layout: &self.layout,
+                    state: &self.state,
+                    picker: &self.picker,
+                    max_peers: self.config.max_peers,
+                    own_peer_id: self.peer_id,
+                };
+                if self.swarm.handle_dial_outcome(outcome, ctx) {
+                    self.snapshot_dirty = true;
+                }
+            }
+            SwarmEvent::SessionExit(res) => {
+                self.swarm.handle_session_exit(res);
+                self.snapshot_dirty = true;
+            }
+            SwarmEvent::Commit(commit_ev) => {
+                self.handle_commit_event(commit_ev).await;
+            }
+        }
+    }
+
+    async fn initialize_startup(&mut self) {
+        let any_on_disk = any_file_exists(&self.layout).await;
+        if self.config.recheck_on_start
+            || (!self.loaded_from_disk && any_on_disk)
+        {
+            self.start_recheck(PostRecheck::Resume);
+        } else {
+            self.activate_from_state();
+            self.publish_snapshot();
         }
     }
 
     async fn handle_command(&mut self, cmd: Option<ActorCommand>) -> bool {
         match cmd {
             Some(ActorCommand::Pause) => {
-                if !matches!(
-                    self.status,
-                    TorrentStatus::Paused | TorrentStatus::Completed
-                ) {
-                    if self.status == TorrentStatus::Checking {
-                        self.recheck_tasks.abort_all();
-                        while self.recheck_tasks.join_next().await.is_some() {}
-                        self.post_recheck = PostRecheck::Pause;
-                    } else {
-                        self.stop_swarm(true).await;
-                    }
-                    self.status = TorrentStatus::Paused;
-                    self.publish_snapshot();
-                }
+                self.pause().await;
                 true
             }
             Some(ActorCommand::Resume) => {
-                if matches!(
-                    self.status,
-                    TorrentStatus::Paused | TorrentStatus::Error(_)
-                ) {
-                    let complete = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .is_complete();
-                    if complete && self.config.no_seed {
-                        self.status = TorrentStatus::Completed;
-                    } else {
-                        self.status = if complete {
-                            TorrentStatus::Seeding
-                        } else {
-                            TorrentStatus::Downloading
-                        };
-                        self.start_swarm();
-                    }
-                    self.publish_snapshot();
-                }
+                self.resume();
                 true
             }
             Some(ActorCommand::Recheck) => {
-                if self.status != TorrentStatus::Checking {
-                    let post = if matches!(
-                        self.status,
-                        TorrentStatus::Downloading | TorrentStatus::Seeding
-                    ) {
-                        self.stop_swarm(false).await;
-                        PostRecheck::Resume
-                    } else {
-                        PostRecheck::Pause
-                    };
-                    self.start_recheck(post);
-                }
+                self.recheck().await;
                 true
             }
             Some(ActorCommand::CanAcceptInbound {
@@ -338,21 +268,161 @@ impl TorrentActor {
                 true
             }
             Some(ActorCommand::InboundPeer(conn)) => {
-                if matches!(
-                    self.status,
-                    TorrentStatus::Downloading | TorrentStatus::Seeding
-                ) {
-                    self.attach_connection(conn);
+                if self.is_active() {
+                    let ctx = SwarmSessionContext {
+                        info: &self.info,
+                        layout: &self.layout,
+                        state: &self.state,
+                        picker: &self.picker,
+                        max_peers: self.config.max_peers,
+                        own_peer_id: self.peer_id,
+                    };
+                    if self.swarm.attach_connection(conn, ctx) {
+                        self.snapshot_dirty = true;
+                    }
                 }
                 true
             }
             Some(ActorCommand::Stop) | None => {
-                self.recheck_tasks.abort_all();
-                while self.recheck_tasks.join_next().await.is_some() {}
+                self.abort_recheck().await;
                 self.stop_swarm(true).await;
                 false
             }
         }
+    }
+
+    async fn pause(&mut self) {
+        if matches!(
+            self.status,
+            TorrentStatus::Paused | TorrentStatus::Completed
+        ) {
+            return;
+        }
+        if self.status == TorrentStatus::Checking {
+            self.abort_recheck().await;
+            self.post_recheck = PostRecheck::Pause;
+        } else {
+            self.stop_swarm(true).await;
+        }
+        self.status = TorrentStatus::Paused;
+        self.publish_snapshot();
+    }
+
+    fn resume(&mut self) {
+        if !matches!(
+            self.status,
+            TorrentStatus::Paused | TorrentStatus::Error(_)
+        ) {
+            return;
+        }
+        self.activate_from_state();
+        self.publish_snapshot();
+    }
+
+    async fn recheck(&mut self) {
+        if self.status == TorrentStatus::Checking {
+            return;
+        }
+        let post = if self.is_active() {
+            self.stop_swarm(false).await;
+            PostRecheck::Resume
+        } else {
+            PostRecheck::Pause
+        };
+        self.start_recheck(post);
+    }
+
+    fn start_swarm(&mut self) {
+        let ctx = SwarmSessionContext {
+            info: &self.info,
+            layout: &self.layout,
+            state: &self.state,
+            picker: &self.picker,
+            max_peers: self.config.max_peers,
+            own_peer_id: self.peer_id,
+        };
+        self.swarm.start(ctx);
+        let params = self.build_announce_params(Some(TrackerEvent::Started));
+        self.tracker.spawn_announce(&self.metadata, params, true);
+    }
+
+    pub(super) async fn stop_swarm(&mut self, send_stopped: bool) {
+        self.tracker.abort_all().await;
+        let was_active = self.swarm.stop().await;
+        self.reset_picker();
+        self.clear_and_save_state(was_active).await;
+
+        if was_active && send_stopped {
+            self.announce_event_bounded(TrackerEvent::Stopped).await;
+        }
+    }
+
+    fn reset_picker(&self) {
+        let mut picker =
+            self.picker.lock().unwrap_or_else(PoisonError::into_inner);
+        *picker = PiecePicker::new(self.info.num_pieces());
+    }
+
+    async fn clear_and_save_state(&self, should_save: bool) {
+        let state_bytes = {
+            let mut state =
+                self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.clear_in_flight();
+            state.clear_pending_commits();
+            let res = should_save.then(|| state.to_bytes());
+            drop(state);
+            res
+        };
+        let Some(bytes_res) = state_bytes else {
+            return;
+        };
+        match bytes_res {
+            Ok(bytes) => {
+                if let Err(err) =
+                    State::save_bytes(&self.info.info_hash, &bytes).await
+                {
+                    warn!(
+                        info_hash = %self.info.info_hash,
+                        error = %err,
+                        "failed saving state on stop"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(
+                    info_hash = %self.info.info_hash,
+                    error = %err,
+                    "failed serializing state on stop"
+                );
+            }
+        }
+    }
+
+    fn on_tracker_outcome(&mut self, outcome: tracker::TrackerOutcome) {
+        if let Some(peers) =
+            self.tracker.handle_outcome(outcome, self.info.info_hash)
+        {
+            self.swarm.enqueue_peers(peers);
+            self.swarm.replenish_peers(
+                self.config.max_peers,
+                self.info.info_hash,
+                self.peer_id,
+            );
+        }
+    }
+
+    fn can_accept_inbound(
+        &self,
+        addr: SocketAddr,
+        peer_id: Option<PeerId>,
+    ) -> bool {
+        self.is_active()
+            && self.swarm.can_accept_peer(
+                addr,
+                peer_id,
+                self.config.max_peers,
+                self.peer_id,
+            )
     }
 
     async fn handle_commit_event(
@@ -361,7 +431,7 @@ impl TorrentActor {
     ) {
         match commit_ev {
             Ok(CommitEvent::PieceCommit(idx)) => {
-                self.choker.broadcast_cancel(idx);
+                self.swarm.broadcast_cancel(idx);
                 self.check_download_completed().await;
             }
             Ok(CommitEvent::FailedCommit) => {
@@ -371,70 +441,87 @@ impl TorrentActor {
                 self.check_download_completed().await;
             }
             Err(broadcast::error::RecvError::Closed) => {
-                self.commit_rx = None;
+                self.swarm.clear_commit_rx();
             }
         }
     }
 
     async fn check_download_completed(&mut self) {
-        let complete = {
-            let guard =
-                self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.is_complete()
-        };
+        let complete = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_complete();
         self.snapshot_dirty = true;
         if complete && !self.announced_completed {
-            self.announced_completed = true;
-            info!(
-                info_hash = %self.info.info_hash,
-                name = %self.info.name,
-                "download completed"
-            );
-            if self.config.no_seed {
-                self.announce_event_bounded(TrackerEvent::Completed).await;
-                self.stop_swarm(true).await;
-                self.status = TorrentStatus::Completed;
-            } else {
-                self.spawn_announce(Some(TrackerEvent::Completed));
-                self.status = TorrentStatus::Seeding;
-            }
+            self.on_download_completed().await;
         }
         self.publish_snapshot();
+    }
+
+    async fn on_download_completed(&mut self) {
+        self.announced_completed = true;
+        info!(
+            info_hash = %self.info.info_hash,
+            name = %self.info.name,
+            "download completed"
+        );
+        if self.config.no_seed {
+            self.announce_event_bounded(TrackerEvent::Completed).await;
+            self.stop_swarm(true).await;
+            self.status = TorrentStatus::Completed;
+        } else {
+            let params =
+                self.build_announce_params(Some(TrackerEvent::Completed));
+            self.tracker.spawn_announce(&self.metadata, params, true);
+            self.status = TorrentStatus::Seeding;
+        }
     }
 
     async fn on_fast_tick(&mut self) {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last_rate_sample);
         self.last_rate_sample = now;
-        self.choker.sample_rates(elapsed);
+        self.swarm.sample_rates(elapsed);
 
-        if matches!(
-            self.status,
-            TorrentStatus::Downloading | TorrentStatus::Seeding
-        ) {
-            self.replenish_peers();
-            if self.choker.has_idle_interested_slots() {
-                let is_seeding = self.status == TorrentStatus::Seeding;
-                self.choker.evaluate(is_seeding, false);
-            }
-            if now >= self.next_announce_at {
-                self.spawn_announce(None);
-            }
-            if self.status == TorrentStatus::Seeding
-                && self.seed_ratio_reached()
-            {
-                info!(
-                    info_hash = %self.info.info_hash,
-                    "seed ratio reached; stopping seeding"
-                );
-                self.stop_swarm(true).await;
-                self.status = TorrentStatus::Completed;
-                self.snapshot_dirty = true;
-            }
+        if self.is_active() {
+            self.tick_active_swarm(now).await;
         }
 
-        if !self.active_addrs.is_empty() || self.snapshot_dirty {
+        if self.swarm.has_active_peers() || self.snapshot_dirty {
             self.publish_snapshot();
+        }
+    }
+
+    async fn tick_active_swarm(&mut self, now: Instant) {
+        self.swarm.replenish_peers(
+            self.config.max_peers,
+            self.info.info_hash,
+            self.peer_id,
+        );
+        self.swarm
+            .evaluate_idle_choking(self.status == TorrentStatus::Seeding);
+
+        if self.tracker.is_due(now) {
+            let params = self.build_announce_params(None);
+            self.tracker.spawn_announce(&self.metadata, params, false);
+        }
+
+        if self.status == TorrentStatus::Seeding && self.seed_ratio_reached() {
+            info!(
+                info_hash = %self.info.info_hash,
+                "seed ratio reached; stopping seeding"
+            );
+            self.stop_swarm(true).await;
+            self.status = TorrentStatus::Completed;
+            self.snapshot_dirty = true;
+        }
+    }
+
+    fn on_choke_tick(&mut self) {
+        if self.is_active() {
+            self.swarm
+                .evaluate_choking(self.status == TorrentStatus::Seeding, true);
         }
     }
 
@@ -448,31 +535,62 @@ impl TorrentActor {
         if target <= 0.0 {
             return true;
         }
-        let current_up = self.total_uploaded();
-        let ratio = crate::u64_to_f64(current_up)
+        let ratio = crate::u64_to_f64(self.swarm.total_uploaded())
             / crate::u64_to_f64(self.info.total_length);
         ratio >= target
     }
 
-    pub(super) fn total_uploaded(&self) -> u64 {
-        let active_up: u64 = self
-            .choker
-            .metrics_snapshot()
-            .iter()
-            .map(|m| m.uploaded_bytes())
-            .sum();
-        self.total_uploaded_lifetime.saturating_add(active_up)
+    fn build_announce_params(
+        &self,
+        event: Option<TrackerEvent>,
+    ) -> AnnounceParams {
+        let left = {
+            let state =
+                self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let remaining_pieces = state.num_pieces().saturating_sub(
+                u32::try_from(state.completed_pieces()).unwrap_or(u32::MAX),
+            );
+            drop(state);
+            u64::from(remaining_pieces)
+                .saturating_mul(u64::from(self.info.piece_length))
+                .min(self.info.total_length)
+        };
+
+        AnnounceParams {
+            info_hash: self.info.info_hash,
+            peer_id: self.peer_id,
+            port: self.listen_port,
+            uploaded: self.swarm.total_uploaded(),
+            downloaded: self.swarm.total_downloaded(),
+            left,
+            event,
+            numwant: u32::try_from(self.config.max_peers).unwrap_or(50),
+        }
     }
 
-    pub(super) fn total_downloaded(&self) -> u64 {
-        let active_down: u64 = self
-            .choker
-            .metrics_snapshot()
-            .iter()
-            .map(|m| m.downloaded_bytes())
-            .sum();
-        self.total_downloaded_lifetime.saturating_add(active_down)
+    async fn announce_event_bounded(&self, event: TrackerEvent) {
+        if self.metadata.tracker_urls().is_empty() {
+            return;
+        }
+        let params = self.build_announce_params(Some(event));
+        let _ = timeout(
+            EVENT_ANNOUNCE_TIMEOUT,
+            tracker_client::announce(&self.metadata, &params),
+        )
+        .await;
     }
+}
+
+fn build_files_snapshot(layout: &FileLayout) -> Arc<[FileSnapshot]> {
+    layout
+        .files()
+        .iter()
+        .map(|f| FileSnapshot {
+            path: f.final_path.clone(),
+            length: f.length,
+        })
+        .collect::<Vec<_>>()
+        .into()
 }
 
 #[cfg(test)]
@@ -484,7 +602,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::torrent::{Info, InfoHash, info::FileMode};
+    use crate::{
+        peer::Peer,
+        torrent::{Info, InfoHash, info::FileMode},
+    };
+    use pool::PeerPool;
 
     #[tokio::test]
     async fn failed_dials_do_not_leak_active_addrs_capacity() {
@@ -527,17 +649,23 @@ mod tests {
 
     #[test]
     fn dial_outcome_failure_frees_dialing_addrs_and_keeps_active_addrs_empty() {
-        let active: HashSet<SocketAddr> = HashSet::new();
-        let mut dialing: HashSet<SocketAddr> = HashSet::new();
+        let mut pool = PeerPool::default();
         let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001);
         let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40002);
 
-        dialing.insert(addr1);
-        dialing.insert(addr2);
-        dialing.remove(&addr1);
-        dialing.remove(&addr2);
-        assert!(active.is_empty());
-        assert!(dialing.is_empty());
+        pool.enqueue_unique(vec![
+            Peer::new(Ipv4Addr::LOCALHOST, 40001),
+            Peer::new(Ipv4Addr::LOCALHOST, 40002),
+        ]);
+        assert!(pool.pop_dialable(2, 2).is_some());
+        assert!(pool.pop_dialable(2, 2).is_some());
+        assert!(pool.is_dialing_for_test(&addr1));
+        assert!(pool.is_dialing_for_test(&addr2));
+
+        pool.mark_dial_failed(&addr1, Duration::from_secs(60));
+        pool.mark_dial_failed(&addr2, Duration::from_secs(60));
+        assert!(!pool.has_active_peers());
+        assert_eq!(pool.total_slots(), 0);
     }
 
     fn make_test_actor(
@@ -560,17 +688,8 @@ mod tests {
             .atomic();
         let layout = FileLayout::build(out_dir, &norm).unwrap().atomic();
         let state = State::try_from(norm.as_ref()).unwrap();
-        let metadata = Arc::new(Metadata::fake());
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
-        let files_snapshot: Arc<[FileSnapshot]> = layout
-            .files()
-            .iter()
-            .map(|f| FileSnapshot {
-                path: f.final_path.clone(),
-                length: f.length,
-            })
-            .collect::<Vec<_>>()
-            .into();
+        let files_snapshot = build_files_snapshot(&layout);
         let snap = TorrentActor::build_snapshot_from(
             &norm,
             files_snapshot.clone(),
@@ -581,52 +700,31 @@ mod tests {
             0,
         );
         let (snapshot_tx, snapshot_rx) = watch::channel(snap);
-        let now = Instant::now();
-        let actor = TorrentActor {
-            metadata,
-            info: norm,
-            layout,
-            state: Arc::new(Mutex::new(state)),
-            picker: Arc::new(Mutex::new(PiecePicker::new(2))),
-            config: EngineConfig {
-                output_dir: out_dir.to_path_buf(),
+        let mut actor = TorrentActor::new(
+            TorrentActorArgs {
+                metadata: Arc::new(Metadata::fake()),
+                info: norm,
+                layout,
+                initial_state: state,
+                loaded_from_disk: false,
+                config: EngineConfig {
+                    output_dir: out_dir.to_path_buf(),
+                    listen_port: 0,
+                    max_peers,
+                    max_unchoked: 2,
+                    seed_ratio: None,
+                    no_seed,
+                    recheck_on_start: false,
+                },
+                peer_id: PeerId::generate(),
                 listen_port: 0,
-                max_peers,
-                max_unchoked: 2,
-                seed_ratio: None,
-                no_seed,
-                recheck_on_start: false,
             },
-            peer_id: PeerId::generate(),
-            listen_port: 0,
-            loaded_from_disk: false,
             cmd_rx,
             snapshot_tx,
             files_snapshot,
-            status: TorrentStatus::Downloading,
-            choker: ChokeCoordinator::new(2),
-            active_addrs: HashSet::new(),
-            dialing_addrs: HashSet::new(),
-            candidate_peers: VecDeque::new(),
-            cooldowns: HashMap::new(),
-            committer_client: None,
-            committer_shutdown_tx: None,
-            committer_handle: None,
-            commit_rx: None,
-            session_tasks: JoinSet::new(),
-            session_registry: HashMap::new(),
-            dial_tasks: JoinSet::new(),
-            tracker_tasks: JoinSet::new(),
-            recheck_tasks: JoinSet::new(),
-            post_recheck: PostRecheck::Pause,
-            total_downloaded_lifetime: 0,
-            total_uploaded_lifetime: 0,
-            announced_completed: false,
-            next_announce_at: now,
-            announce_interval: Duration::from_secs(300),
-            last_rate_sample: now,
-            snapshot_dirty: false,
-        };
+        );
+        actor.status = TorrentStatus::Downloading;
+        actor.snapshot_dirty = false;
         (actor, cmd_tx, snapshot_rx)
     }
 
@@ -640,27 +738,40 @@ mod tests {
         let peer = Peer::new(Ipv4Addr::LOCALHOST, port);
         let addr = peer.socket_addr();
 
-        actor.candidate_peers.push_back(peer);
+        let info_hash = actor.info.info_hash;
+        let own_id = actor.peer_id;
+        let max_peers = actor.config.max_peers;
+
         actor
-            .cooldowns
-            .insert(addr, Instant::now() + Duration::from_secs(30));
+            .swarm
+            .peers_mut_for_test()
+            .push_candidate_for_test(peer);
+        actor.swarm.peers_mut_for_test().insert_cooldown_for_test(
+            addr,
+            Instant::now() + Duration::from_secs(30),
+        );
 
         // While in cooldown, peer stays queued and is not dialed.
-        actor.replenish_peers();
-        assert_eq!(actor.candidate_peers.len(), 1);
-        assert!(actor.dialing_addrs.is_empty());
+        actor.swarm.replenish_peers(max_peers, info_hash, own_id);
+        assert_eq!(
+            actor.swarm.peers_mut_for_test().candidate_len_for_test(),
+            1
+        );
+        assert!(!actor.swarm.peers_mut_for_test().is_dialing_for_test(&addr));
 
         // Once cooldown expires, replenish_peers dials it.
-        actor.cooldowns.insert(
+        actor.swarm.peers_mut_for_test().insert_cooldown_for_test(
             addr,
             Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
         );
-        actor.replenish_peers();
-        assert!(actor.candidate_peers.is_empty());
-        assert!(actor.dialing_addrs.contains(&addr));
+        actor.swarm.replenish_peers(max_peers, info_hash, own_id);
+        assert_eq!(
+            actor.swarm.peers_mut_for_test().candidate_len_for_test(),
+            0
+        );
+        assert!(actor.swarm.peers_mut_for_test().is_dialing_for_test(&addr));
 
-        actor.dial_tasks.abort_all();
-        while actor.dial_tasks.join_next().await.is_some() {}
+        actor.swarm.abort_dials().await;
     }
 
     #[test]
@@ -683,8 +794,7 @@ mod tests {
         actor.status = TorrentStatus::Downloading;
 
         // Register one peer (reaches max_peers=1) and verify both duplicate peer_id & full capacity reject.
-        let (_sid, _m, _rx) = actor.choker.register(addr1, Some(other_id));
-        actor.active_addrs.insert(addr1);
+        actor.swarm.register_peer_for_test(addr1, Some(other_id));
         assert!(!actor.can_accept_inbound(addr2, Some(other_id)));
         assert!(!actor.can_accept_inbound(addr2, Some(third_id)));
 
