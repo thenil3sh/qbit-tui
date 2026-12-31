@@ -1,56 +1,261 @@
+use std::net::Ipv4Addr;
 
-use crate::{torrent, tracker::peer::Peer};
+use bendy::decoding::{Decoder, Object};
 
-#[derive(serde::Deserialize, Debug)] //////////////////////////////////////// only now
-#[cfg_attr(test, derive(PartialEq))]
+use crate::{
+    peer::{Peer, id::Id},
+    tracker::{Error, Result},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub interval: u32,
+    pub min_interval: Option<u32>,
+    pub complete: Option<u32>,
+    pub incomplete: Option<u32>,
     pub peers: Vec<Peer>,
 }
 
-impl Response {
-    fn new(torrent : &torrent::Metadata) {
-
-    }
-}
-
 impl TryFrom<&[u8]> for Response {
-    type Error = bendy::serde::Error;
-    fn try_from(value: &[u8]) -> Result<Self, bendy::serde::Error> {
-        bendy::serde::from_bytes(value)
+    type Error = Error;
+
+    fn try_from(value: &[u8]) -> Result<Self> {
+        let mut decoder = Decoder::new(value);
+        let obj = decoder
+            .next_object()
+            .map_err(|e| Error::Bencode(e.to_string()))?
+            .ok_or_else(|| Error::Bencode("empty tracker response".to_string()))?;
+
+        let Object::Dict(mut dict) = obj else {
+            return Err(Error::Bencode(
+                "expected top-level bencoded dictionary".to_string(),
+            ));
+        };
+
+        let mut failure_reason: Option<String> = None;
+        let mut interval: Option<u32> = None;
+        let mut min_interval: Option<u32> = None;
+        let mut complete: Option<u32> = None;
+        let mut incomplete: Option<u32> = None;
+        let mut peers: Option<Vec<Peer>> = None;
+
+        while let Some((key, val)) = dict
+            .next_pair()
+            .map_err(|e| Error::Bencode(e.to_string()))?
+        {
+            match key {
+                b"failure reason" => {
+                    if let Object::Bytes(b) = val {
+                        failure_reason = Some(String::from_utf8_lossy(b).into_owned());
+                    }
+                }
+                b"interval" => {
+                    if let Object::Integer(s) = val {
+                        interval = s.parse::<u32>().ok();
+                    }
+                }
+                b"min interval" => {
+                    if let Object::Integer(s) = val {
+                        min_interval = s.parse::<u32>().ok();
+                    }
+                }
+                b"complete" => {
+                    if let Object::Integer(s) = val {
+                        complete = s.parse::<u32>().ok();
+                    }
+                }
+                b"incomplete" => {
+                    if let Object::Integer(s) = val {
+                        incomplete = s.parse::<u32>().ok();
+                    }
+                }
+                b"peers" => match val {
+                    Object::Bytes(raw) => {
+                        peers = Some(parse_compact_peers(raw)?);
+                    }
+                    Object::List(list) => {
+                        peers = Some(parse_dict_peers(list)?);
+                    }
+                    _ => {
+                        return Err(Error::Bencode(
+                            "unexpected type for tracker peers field".to_string(),
+                        ));
+                    }
+                },
+                _ => {
+                    skip_object(val)?;
+                }
+            }
+        }
+
+        if let Some(reason) = failure_reason {
+            return Err(Error::FailureReason(reason));
+        }
+
+        let interval = interval.unwrap_or(900);
+        let peers = peers.unwrap_or_default();
+
+        Ok(Self {
+            interval,
+            min_interval,
+            complete,
+            incomplete,
+            peers,
+        })
     }
 }
 
-#[allow(unused)]
-mod test {
+fn skip_object(obj: Object<'_, '_>) -> Result<()> {
+    match obj {
+        Object::Bytes(_) | Object::Integer(_) => Ok(()),
+        Object::List(mut list) => {
+            while let Some(item) = list
+                .next_object()
+                .map_err(|e| Error::Bencode(e.to_string()))?
+            {
+                skip_object(item)?;
+            }
+            Ok(())
+        }
+        Object::Dict(mut dict) => {
+            while let Some((_, val)) = dict
+                .next_pair()
+                .map_err(|e| Error::Bencode(e.to_string()))?
+            {
+                skip_object(val)?;
+            }
+            Ok(())
+        }
+    }
+}
 
-    use super::{Response, Peer};
-    use std::net::Ipv4Addr;
+fn parse_compact_peers(raw: &[u8]) -> Result<Vec<Peer>> {
+    if !raw.len().is_multiple_of(6) {
+        return Err(Error::Bencode(format!(
+            "compact peers byte length {} is not a multiple of 6",
+            raw.len()
+        )));
+    }
+
+    let (chunks, _) = raw.as_chunks::<6>();
+    let peers = chunks
+        .iter()
+        .map(|chunk| {
+            let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+            let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+            Peer::new(ip, port)
+        })
+        .collect();
+    Ok(peers)
+}
+
+fn parse_dict_peers(mut list: bendy::decoding::ListDecoder<'_, '_>) -> Result<Vec<Peer>> {
+    let mut peers = Vec::new();
+    while let Some(item) = list
+        .next_object()
+        .map_err(|e| Error::Bencode(e.to_string()))?
+    {
+        let Object::Dict(mut dict) = item else {
+            return Err(Error::Bencode(
+                "expected dictionary inside peers list".to_string(),
+            ));
+        };
+
+        let mut ip: Option<Ipv4Addr> = None;
+        let mut port: Option<u16> = None;
+        let mut id: Option<Id> = None;
+
+        while let Some((k, v)) = dict
+            .next_pair()
+            .map_err(|e| Error::Bencode(e.to_string()))?
+        {
+            match k {
+                b"ip" => {
+                    if let Object::Bytes(b) = v {
+                        let s = std::str::from_utf8(b)
+                            .map_err(|e| Error::Bencode(e.to_string()))?;
+                        ip = s.parse::<Ipv4Addr>().ok();
+                    }
+                }
+                b"port" => {
+                    if let Object::Integer(s) = v {
+                        port = s.parse::<u16>().ok();
+                    }
+                }
+                b"peer id" | b"id" => {
+                    if let Object::Bytes(b) = v
+                        && let Ok(arr) = <[u8; 20]>::try_from(b)
+                    {
+                        id = Some(Id::from(arr));
+                    }
+                }
+                _ => {
+                    skip_object(v)?;
+                }
+            }
+        }
+
+        if let (Some(ip), Some(port)) = (ip, port) {
+            peers.push(Peer { ip, port, id });
+        }
+    }
+    Ok(peers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
-    fn parsing_valid_response() {
+    fn parsing_valid_dict_response() {
         let response =
             b"d8:intervali900e5:peersld2:ip7:0.0.0.04:porti3421eed2:ip7:1.2.3.44:porti1234eeee";
-        let expected_response = Response {
+        let expected = Response {
             interval: 900,
+            min_interval: None,
+            complete: None,
+            incomplete: None,
             peers: vec![
-                Peer { ip : Ipv4Addr::new(0,0,0,0), port : 3421, id : None },
-                Peer { ip : Ipv4Addr::new(1,2,3,4), port : 1234, id : None },
+                Peer::new(Ipv4Addr::new(0, 0, 0, 0), 3421),
+                Peer::new(Ipv4Addr::new(1, 2, 3, 4), 1234),
             ],
         };
 
-        let parsed_response : Response = bendy::serde::from_bytes(response).unwrap();
-
-        assert_eq!(expected_response, parsed_response);
+        let parsed = Response::try_from(response.as_slice()).unwrap();
+        assert_eq!(expected, parsed);
     }
 
     #[test]
-    fn parsing_invalid_response() {
-        let response =
-            b"d8:intervali900e5:peersld2:ip7:0.0.0.04:porti3421eed2:ip7:1.2.3.44:porti1234ee";
-        
-        assert!(bendy::serde::from_bytes::<Response>(response).is_err());
+    fn parsing_compact_bep23_peers() {
+        let mut raw = b"d8:intervali1800e5:peers12:".to_vec();
+        raw.extend_from_slice(&[127, 0, 0, 1, 0x1A, 0xE1]); // 127.0.0.1:6881
+        raw.extend_from_slice(&[192, 168, 1, 10, 0xC8, 0xD5]); // 192.168.1.10:51413
+        raw.push(b'e');
+
+        let parsed = Response::try_from(raw.as_slice()).unwrap();
+        assert_eq!(parsed.interval, 1800);
+        assert_eq!(
+            parsed.peers,
+            vec![
+                Peer::new(Ipv4Addr::new(127, 0, 0, 1), 6881),
+                Peer::new(Ipv4Addr::new(192, 168, 1, 10), 51413),
+            ]
+        );
     }
 
+    #[test]
+    fn rejects_invalid_compact_length_and_failure_reason() {
+        let bad_compact = b"d8:intervali900e5:peers5:12345e";
+        assert!(Response::try_from(bad_compact.as_slice()).is_err());
 
+        let failure = b"d14:failure reason12:invalid hash8:intervali900ee";
+        assert!(matches!(
+            Response::try_from(failure.as_slice()),
+            Err(Error::FailureReason(msg)) if msg == "invalid hash"
+        ));
+
+        let truncated =
+            b"d8:intervali900e5:peersld2:ip7:0.0.0.04:porti3421eed2:ip7:1.2.3.44:porti1234ee";
+        assert!(Response::try_from(truncated.as_slice()).is_err());
+    }
 }
