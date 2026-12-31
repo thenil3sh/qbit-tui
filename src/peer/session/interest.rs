@@ -8,7 +8,8 @@ use crate::peer::{
 const MAX_SERVED_BLOCK_LEN: u32 = 32 * 1024;
 
 impl Session {
-    /// Selects and reserves an interesting piece using the shared [`PiecePicker`].
+    /// Selects and reserves an interesting piece using the shared
+    /// [`crate::torrent::PiecePicker`].
     /// Returns `Some((index, is_endgame))` or `None` if no piece is currently selectable.
     pub(crate) fn reserve_interesting_piece(&self) -> Option<(u32, bool)> {
         let mut state =

@@ -120,8 +120,8 @@ impl PeerPool {
     }
 
     #[cfg(test)]
-    pub(super) fn candidate_len_for_test(&self) -> usize {
-        self.candidate_peers.len()
+    pub(super) const fn candidate_peers_for_test(&self) -> &VecDeque<Peer> {
+        &self.candidate_peers
     }
 
     #[cfg(test)]

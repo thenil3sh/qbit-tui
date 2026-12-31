@@ -754,7 +754,11 @@ mod tests {
         // While in cooldown, peer stays queued and is not dialed.
         actor.swarm.replenish_peers(max_peers, info_hash, own_id);
         assert_eq!(
-            actor.swarm.peers_mut_for_test().candidate_len_for_test(),
+            actor
+                .swarm
+                .peers_mut_for_test()
+                .candidate_peers_for_test()
+                .len(),
             1
         );
         assert!(!actor.swarm.peers_mut_for_test().is_dialing_for_test(&addr));
@@ -766,7 +770,11 @@ mod tests {
         );
         actor.swarm.replenish_peers(max_peers, info_hash, own_id);
         assert_eq!(
-            actor.swarm.peers_mut_for_test().candidate_len_for_test(),
+            actor
+                .swarm
+                .peers_mut_for_test()
+                .candidate_peers_for_test()
+                .len(),
             0
         );
         assert!(actor.swarm.peers_mut_for_test().is_dialing_for_test(&addr));

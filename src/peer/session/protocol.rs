@@ -266,7 +266,7 @@ impl Session {
     }
 
     /// Forwards downloaded piece to committer, clearing `self.current_piece`
-    /// and marking the piece as pending commit in [`torrent::State`] so it cannot be
+    /// and marking the piece as pending commit in [`crate::torrent::State`] so it cannot be
     /// re-requested while disk writes are in flight.
     pub(crate) async fn handle_completed_piece(
         &mut self,
