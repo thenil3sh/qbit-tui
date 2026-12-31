@@ -1,70 +1,72 @@
-use std::{collections::{HashSet, VecDeque}, time::Duration};
+use std::collections::{HashSet, VecDeque};
 
 use bytes::{Bytes, BytesMut};
-use rand::Fill;
-
 use sha1::{Digest, Sha1};
-use tokio::time::sleep;
 
-use crate::{peer::{session::{self, piece}, Message, PeerSession as Session}, torrent::CommitJob};
+use crate::{
+    peer::{
+        Message, PeerSession as Session,
+        session::{self, piece},
+    },
+    torrent::CommitJob,
+};
+
+pub const DEFAULT_BLOCK_LEN: u32 = 16384;
+const PIPELINE_DEPTH: usize = 4;
 
 pub struct Piece {
     index: u32,
-
+    #[allow(clippy::struct_field_names)]
     piece_len: u32,
     max_block_len: u32,
-
     pending: VecDeque<Block>,
     on_fly: HashSet<u32>,
     received: HashSet<u32>,
-
     buffer: BytesMut,
 }
 
 impl Piece {
+    #[must_use]
     pub fn new(index: u32, piece_len: u32) -> Self {
-        let mut offset = 0;
-        let max_block_len = 16384; // HARD CODED, i'll take care of it
+        let max_block_len = DEFAULT_BLOCK_LEN;
+        let capacity = usize::try_from(piece_len.div_ceil(max_block_len)).unwrap_or(1);
+        let mut pending = VecDeque::with_capacity(capacity);
 
-        let mut pending = VecDeque::with_capacity((piece_len / max_block_len + 1) as usize);
+        let mut offset = 0u32;
         while offset < piece_len {
-            if offset + max_block_len > piece_len {
-                pending.push_back(Block::new(offset, piece_len - offset));
-            } else {
-                pending.push_back(Block::new(offset, max_block_len));
-            }
-            offset += max_block_len;
+            let len = max_block_len.min(piece_len - offset);
+            pending.push_back(Block::new(offset, len));
+            offset = offset.saturating_add(max_block_len);
         }
-        let buffer = BytesMut::zeroed(piece_len as usize);
+
+        let buf_len = usize::try_from(piece_len).unwrap_or(0);
+        let buffer = BytesMut::zeroed(buf_len);
         Self {
             index,
+            piece_len,
             max_block_len,
             pending,
-            piece_len,
             on_fly: HashSet::new(),
             received: HashSet::new(),
-
             buffer,
         }
     }
 
-    pub fn index(&self) -> u32 {
+    #[must_use]
+    pub const fn index(&self) -> u32 {
         self.index
     }
 
-    fn total_blocks(&self) -> u32 {
-        (self.piece_len + self.max_block_len - 1) / self.max_block_len
+    #[must_use]
+    pub const fn piece_len(&self) -> u32 {
+        self.piece_len
     }
 
+    const fn total_blocks(&self) -> u32 {
+        self.piece_len.div_ceil(self.max_block_len)
+    }
 
-    /// Returns a `Some(Message::Request)` of a Piece block\
-    /// Returns None up when when pipeline's on-fly capacity is reached
-    /// ## Example
-    /// ```rs
-    /// while let Some(request) = piece.next_block() {
-    ///         /* Request here maybe */
-    /// }
-    /// ```
+    /// Pops the next block request and marks it as in flight.
     pub fn next_block(&mut self) -> Option<Message> {
         if let Some(Block { offset, length }) = self.pending.pop_front() {
             self.on_fly.insert(offset);
@@ -76,131 +78,152 @@ impl Piece {
         }
         None
     }
-    
-    /// Loses ownership of the buffer, also Piece gets moved
+
+    /// Drains all in-flight offsets and converts them into `(offset, length)` pairs
+    /// for sending [`Message::Cancel`].
+    pub fn drain_on_fly(&mut self) -> Vec<(u32, u32)> {
+        self.on_fly
+            .drain()
+            .filter_map(|offset| {
+                if offset < self.piece_len {
+                    let len = self.max_block_len.min(self.piece_len - offset);
+                    Some((offset, len))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Consumes `self` and returns the frozen assembled piece bytes.
+    #[must_use]
     pub fn owned_buffer(self) -> Bytes {
         self.buffer.freeze()
     }
 
+    #[must_use]
     pub fn can_request_more(&self) -> bool {
-        self.on_fly.len() < 4
+        self.on_fly.len() < PIPELINE_DEPTH
     }
 
+    #[must_use]
     pub fn has_pending_req(&self) -> bool {
         !self.pending.is_empty()
     }
 
+    #[must_use]
     pub fn progress(&self) -> (usize, usize) {
-        (self.received.len(), self.total_blocks() as usize)
+        (
+            self.received.len(),
+            usize::try_from(self.total_blocks()).unwrap_or(usize::MAX),
+        )
     }
 
-    
-    fn in_flight_count(&self) -> usize {
-        self.on_fly.len()
-    }
-
+    #[must_use]
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
 
+    /// Validates and writes a received block into the piece buffer.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidPieceIndex`], [`Error::InvalidBlockLength`],
+    /// [`Error::DuplicateBlock`], or [`Error::UnexpectedBlock`] without panicking.
     pub fn update_buffer(&mut self, index: u32, offset: u32, data: &[u8]) -> piece::Result<()> {
-        let expected_len = if offset + self.max_block_len > self.piece_len {
-            self.piece_len - offset
-        } else {
-            self.max_block_len
-        };
+        if self.index != index {
+            return Err(Error::InvalidPieceIndex);
+        }
+        if offset >= self.piece_len {
+            return Err(Error::InvalidBlockLength);
+        }
+        let expected_len = self.max_block_len.min(self.piece_len - offset);
 
-        if expected_len > self.max_block_len
-            || self.index != index
-            || expected_len != data.len() as u32
-        {
-            eprintln!("\x1b[37mSelf.index : {}, found : {}\x1b[0m",
-                self.index(),
-                index
-            );
-
-            return Err(Error::BadPiece);
-        } else if self.received.contains(&offset) {
+        if self.received.contains(&offset) {
             return Err(Error::DuplicateBlock {
                 index: self.index,
                 block: offset,
             });
-        } else if !self.on_fly.contains(&offset) {
-            eprintln!("{:?}", self.on_fly);
+        }
+        if !self.on_fly.contains(&offset) {
             return Err(Error::UnexpectedBlock {
                 index: self.index,
                 block: offset,
             });
         }
-
-        if offset + expected_len > self.buffer.len() as u32 {
-            eprintln!("\x1b[31mAccessing offset {}, but length is {}\x1b[0m", offset + expected_len, self.buffer.len());
+        let expected = usize::try_from(expected_len).map_err(|_| Error::InvalidBlockLength)?;
+        if data.len() != expected {
+            return Err(Error::InvalidBlockLength);
         }
-        
-        self.buffer[offset as usize..(offset + expected_len) as usize].copy_from_slice(data);
+
+        let start = usize::try_from(offset).map_err(|_| Error::InvalidBlockLength)?;
+        let end = start
+            .checked_add(data.len())
+            .ok_or(Error::InvalidBlockLength)?;
+        let dst = self
+            .buffer
+            .get_mut(start..end)
+            .ok_or(Error::InvalidBlockLength)?;
+        dst.copy_from_slice(data);
+
         self.on_fly.remove(&offset);
         self.received.insert(offset);
         Ok(())
     }
 
-    
     pub fn rebuild_pending(&mut self) {
         self.pending.clear();
-        let mut offset = 0;
+        let mut offset = 0u32;
         while offset < self.piece_len {
             let len = self.max_block_len.min(self.piece_len - offset);
             self.pending.push_back(Block::new(offset, len));
-            offset += self.max_block_len;
+            offset = offset.saturating_add(self.max_block_len);
         }
     }
 
     pub fn reset(&mut self) {
-        self.buffer = BytesMut::with_capacity(self.piece_len as usize);
-        self.buffer.fill(0);
+        let buf_len = usize::try_from(self.piece_len).unwrap_or(0);
+        self.buffer = BytesMut::zeroed(buf_len);
         self.on_fly.clear();
-        self.pending = VecDeque::with_capacity(self.total_blocks() as usize);
         self.received.clear();
         self.rebuild_pending();
     }
 
-
-    pub fn verify(&self, pieces : &[u8]) -> bool {
+    /// Verifies the assembled buffer against the expected 20-byte SHA-1 hash.
+    #[must_use]
+    pub fn verify_hash(&self, expected_hash: &[u8; 20]) -> bool {
         let mut hasher = Sha1::new();
         hasher.update(&self.buffer);
-        let result = hasher.finalize();
-
-        let index = self.index as usize;
-        let range = index * 20..index * 20 + 20;
-        let pieces = &pieces[range];
-
-        *pieces == *result
+        let result: [u8; 20] = hasher.finalize().into();
+        &result == expected_hash
     }
 
+    #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.buffer
     }
 
+    #[must_use]
     pub fn is_complete(&self) -> bool {
-        let expected_blocks = self.total_blocks();
-        return expected_blocks == self.received.len() as u32 && self.on_fly.is_empty();
+        usize::try_from(self.total_blocks()).is_ok_and(|total| total == self.received.len())
+            && self.on_fly.is_empty()
     }
 }
 
 impl Session {
-    /// Forwards downloaded piece to committer, leaving self.current_piece with None
+    /// Forwards downloaded piece to committer, clearing `self.current_piece`
+    /// and marking the piece as pending commit in [`State`] so it cannot be
+    /// re-requested while disk writes are in flight.
     pub(crate) async fn handle_completed_piece(&mut self) -> session::Result<()> {
-        let commit_job = CommitJob::from(
-            self.current_piece
-                // Self piece is none, from this point
-                .take()
-                .expect("Tried to take out a None Piece, got smacked"),
-        );
-
-        self.commit_tx.send(commit_job).await?;
-
-        // Shutup, I'm having a break
-        sleep(Duration::from_millis(50)).await;
-
+        let Some(piece) = self.current_piece.take() else {
+            return Ok(());
+        };
+        let index = piece.index();
+        self.state.lock().await.mark_pending_commit(index);
+        let commit_job = CommitJob::from(piece);
+        if let Err(err) = self.commit_tx.send(commit_job).await {
+            self.state.lock().await.clear_pending_commit(index);
+            return Err(err.into());
+        }
         Ok(())
     }
 }
@@ -212,16 +235,16 @@ pub enum Error {
     #[error("Received bad piece from peer")]
     BadPiece,
 
-    #[error("Peer send a duplicate block")]
+    #[error("Peer sent a duplicate block")]
     DuplicateBlock { index: u32, block: u32 },
 
-    #[error("Recieved invalid block from peer")]
+    #[error("Received unexpected block from peer")]
     UnexpectedBlock { index: u32, block: u32 },
 
-    #[error("Recieved block with invalid block length")]
+    #[error("Received block with invalid block length")]
     InvalidBlockLength,
 
-    #[error("Recieved piece with invalid index")]
+    #[error("Received piece with invalid index")]
     InvalidPieceIndex,
 
     #[error("Hash check failed")]
@@ -234,7 +257,57 @@ struct Block {
 }
 
 impl Block {
-    fn new(offset: u32, length: u32) -> Self {
+    const fn new(offset: u32, length: u32) -> Self {
         Self { offset, length }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adversarial_offsets_and_reset_do_not_panic() {
+        let mut piece = Piece::new(0, 20_000);
+        // Request block 0
+        let msg = piece.next_block().unwrap();
+        assert!(matches!(
+            msg,
+            Message::Request {
+                index: 0,
+                offset: 0,
+                length: 16384
+            }
+        ));
+
+        // Adversarial offset > piece_len must return Err, not panic
+        assert!(piece.update_buffer(0, u32::MAX, &[1, 2, 3]).is_err());
+        assert!(piece.update_buffer(0, 25_000, &[1, 2, 3]).is_err());
+        // Wrong index must return Err
+        assert!(piece.update_buffer(1, 0, &[0u8; 16384]).is_err());
+        // Wrong length must return Err
+        assert!(piece.update_buffer(0, 0, &[0u8; 10]).is_err());
+
+        // Reset must re-allocate zeroed buffer of full length
+        piece.reset();
+        assert_eq!(piece.data().len(), 20_000);
+        let _ = piece.next_block().unwrap();
+        assert!(piece.update_buffer(0, 0, &[0xAB; 16384]).is_ok());
+    }
+
+    #[test]
+    fn verifies_sha1_hash_accurately() {
+        let payload = vec![0xCD; 100];
+        let expected: [u8; 20] = Sha1::digest(&payload).into();
+
+        let mut piece = Piece::new(0, 100);
+        let _ = piece.next_block().unwrap();
+        piece.update_buffer(0, 0, &payload).unwrap();
+        assert!(piece.is_complete());
+        assert!(piece.verify_hash(&expected));
+
+        let mut wrong = expected;
+        wrong[0] ^= 0xff;
+        assert!(!piece.verify_hash(&wrong));
     }
 }

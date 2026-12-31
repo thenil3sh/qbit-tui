@@ -1,9 +1,4 @@
-use std::io::Read;
-
-use qbit::{
-    torrent::Metadata,
-    tracker,
-};
+use qbit::{torrent::Metadata, tracker};
 
 #[tokio::main]
 async fn main() {
@@ -17,9 +12,9 @@ async fn main() {
         .bytes()
         .await
         .expect("Failed to get message body");
-    
-    println!("{}", str::from_utf8(&response).unwrap());
-    
-    let resp : tracker::Response = bendy::serde::from_bytes(response.as_ref()).unwrap();
-    // println!("{:?}", resp);
+
+    println!("{}", String::from_utf8_lossy(&response));
+
+    let resp = tracker::Response::try_from(response.as_ref()).unwrap();
+    println!("{resp:?}");
 }

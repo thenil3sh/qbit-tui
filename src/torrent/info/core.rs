@@ -2,13 +2,13 @@ use serde::Deserialize;
 use serde_bytes::ByteBuf;
 use std::{fmt::Debug, ops::Deref, sync::Arc};
 
-use crate::torrent::{info::{FileMode, NormalisedInfo}, InfoHash};
+use crate::torrent::info::FileMode;
 
-/// # [`Info`]
-/// A direct deserialized Info struct of Bencoded Torrent Metadata.\
-/// Less efficient, and perfomance costing implementation is done with this struct. (unintentionally)\
-/// A derived struct of [`Info`], called [`NormalisedInfo`]  should be considered in practice...
-/// as it offers optimised computation and easier use.
+/// Direct deserialized `info` dictionary of bencoded torrent metadata.
+///
+/// Prefer [`crate::torrent::info::NormalisedInfo`] in runtime code, as it
+/// caches `total_length`, validates invariants up front, and provides `O(1)`
+/// piece length/hash lookups.
 #[derive(Deserialize)]
 pub struct Info {
     pub(crate) name: String,
@@ -18,11 +18,11 @@ pub struct Info {
     pub(crate) pieces: ByteBuf,
 
     #[serde(flatten)]
-    pub(crate) file_mode : FileMode,
+    pub(crate) file_mode: FileMode,
 }
 
-#[derive(Deserialize, Clone, Debug)]
-pub(crate) struct InfoFile {
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct InfoFile {
     pub length: u64,
     pub path: Vec<String>,
 }
@@ -30,23 +30,29 @@ pub(crate) struct InfoFile {
 pub type AtomicInfo = Arc<Info>;
 
 impl Info {
-    /// Returns specified piece's length. Costs
-    /// - _O(1)_ time when it's a single file torrent
-    /// - Otherwise _O(n)_ in case of multiple file torrent.
-    /// 
-    /// [`NormalisedInfo::piece_len`] handles both cases in _O(1)_ time, thus recommended to be taken in use.
-    pub fn piece_len(&self, index: u32) -> u32 {
-        let num_pieces = self.pieces.len() as u32 / 20;
-        if num_pieces <= index {
-            panic!("Index out of bounds, length is {num_pieces}, but found {index:?}");
+    /// Returns the byte length of piece `index`, or `None` if out of bounds or invalid.
+    #[must_use]
+    pub fn piece_len(&self, index: u32) -> Option<u32> {
+        if self.piece_length == 0 || !self.pieces.len().is_multiple_of(20) {
+            return None;
+        }
+        let num_pieces = u32::try_from(self.pieces.len() / 20).ok()?;
+        if index >= num_pieces {
+            return None;
         }
         let total_length = self.total_length();
-        let start = index as u64 * self.piece_length as u64;
-        let end = (start + self.piece_length as u64).min(total_length);
-        (end - start) as u32
+        let start = u64::from(index).checked_mul(u64::from(self.piece_length))?;
+        if start >= total_length {
+            return None;
+        }
+        let end = start
+            .saturating_add(u64::from(self.piece_length))
+            .min(total_length);
+        u32::try_from(end.checked_sub(start)?).ok()
     }
 
     /// Returns total length of downloadable content, in bytes.
+    #[must_use]
     pub fn total_length(&self) -> u64 {
         match self.file_mode.as_ref() {
             FileMode::Single { length } => *length,
@@ -54,7 +60,8 @@ impl Info {
         }
     }
 
-    /// Consumes info and gives out [`AtomicInfo`] (aliased [`Arc<Info>`])
+    /// Consumes info and gives out [`AtomicInfo`] (aliased [`Arc<Info>`]).
+    #[must_use]
     pub fn atomic(self) -> AtomicInfo {
         Arc::new(self)
     }

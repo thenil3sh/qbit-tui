@@ -1,20 +1,20 @@
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::{
-    fmt::{Debug, Display},
+    fmt::{Debug, Display, Write as _},
     ops::Deref,
 };
 
 use crate::torrent::RawInfo;
 
-#[derive(Default, Deserialize, Clone, Copy, Serialize)]
+#[derive(Default, Deserialize, Clone, Copy, Serialize, PartialEq, Eq, Hash)]
 pub struct InfoHash {
     hash: [u8; 20],
 }
 
 impl From<[u8; 20]> for InfoHash {
     fn from(value: [u8; 20]) -> Self {
-        InfoHash { hash: value }
+        Self { hash: value }
     }
 }
 
@@ -24,36 +24,38 @@ impl From<&RawInfo> for InfoHash {
         let buffer: &[u8] = raw_info.as_ref();
         hasher.update(buffer);
         let hash: [u8; 20] = hasher.finalize().into();
-        InfoHash { hash }
+        Self { hash }
     }
 }
 
 impl Display for InfoHash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            self.hash
-                .iter()
-                .map(|x| format!("{x:0x}"))
-                .collect::<String>()
-        )
+        for x in &self.hash {
+            write!(f, "{x:02x}")?;
+        }
+        Ok(())
     }
 }
 
 impl Debug for InfoHash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "\"{}\"", self)
+        write!(f, "\"{self}\"")
     }
 }
 
 impl InfoHash {
+    #[must_use]
     pub fn to_url_encoded(&self) -> String {
-        self.as_ref().iter().map(|x| format!("%{x:02X}")).collect()
+        let mut out = String::with_capacity(60);
+        for x in &self.hash {
+            let _ = write!(out, "%{x:02X}");
+        }
+        out
     }
 
+    #[must_use]
     pub fn to_hex_lower(&self) -> String {
-        self.as_ref().iter().map(|x| format!("{x:x}")).collect()
+        self.to_string()
     }
 }
 
@@ -67,5 +69,26 @@ impl Deref for InfoHash {
 impl AsRef<[u8]> for InfoHash {
     fn as_ref(&self) -> &[u8] {
         &self.hash
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InfoHash;
+
+    #[test]
+    fn zero_padded_hex_is_always_40_chars() {
+        let hash = InfoHash::from([0x00; 20]);
+        assert_eq!(hash.to_string(), "0".repeat(40));
+        assert_eq!(hash.to_hex_lower(), "0".repeat(40));
+
+        let mut bytes = [0u8; 20];
+        bytes[0] = 0x05;
+        bytes[19] = 0x0a;
+        let hash = InfoHash::from(bytes);
+        let hex = hash.to_hex_lower();
+        assert_eq!(hex.len(), 40);
+        assert!(hex.starts_with("05"));
+        assert!(hex.ends_with("0a"));
     }
 }

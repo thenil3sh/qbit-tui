@@ -6,10 +6,23 @@ pub enum Event {
     ChokedMe,
     UnchokedMe,
     PeerInterested,
-    PieceRecieved { index : u32, offset : u32, data : Bytes },
+    PieceReceived {
+        index: u32,
+        offset: u32,
+        data: Bytes,
+    },
     Have(u32),
     KeepAlive,
     PeerNotInterested,
-    PieceRequested { index : u32, offset : u32, length : u32 },
+    PieceRequested {
+        index: u32,
+        offset: u32,
+        length: u32,
+    },
+    PieceCancelled {
+        index: u32,
+        offset: u32,
+        length: u32,
+    },
     Ignore,
 }
