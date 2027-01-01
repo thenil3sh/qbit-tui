@@ -21,7 +21,7 @@ pub(super) enum PostRecheck {
 
 impl TorrentActor {
     pub(super) fn start_recheck(&mut self, post_recheck: PostRecheck) {
-        self.status = TorrentStatus::Checking;
+        self.set_status(TorrentStatus::Checking);
         self.post_recheck = post_recheck;
         self.snapshot_dirty = true;
         self.publish_snapshot();
@@ -62,15 +62,17 @@ impl TorrentActor {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_complete();
-            self.status = if complete && self.config.no_seed {
+            let next_status = if complete && self.config.no_seed {
                 TorrentStatus::Completed
             } else {
                 TorrentStatus::Paused
             };
+            self.set_status(next_status);
         }
         self.post_recheck = PostRecheck::Pause;
         self.snapshot_dirty = true;
         self.publish_snapshot();
+        self.emit_state_synced();
     }
 
     async fn apply_verified_bitfield(

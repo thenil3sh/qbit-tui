@@ -20,6 +20,7 @@ use tracing::{info, warn};
 use crate::{
     engine::{
         EngineConfig,
+        event::{EngineEvent, HydrationFile, TorrentHydration},
         snapshot::{FileSnapshot, TorrentSnapshot, TorrentStatus},
     },
     peer::{Connection, id::Id as PeerId},
@@ -40,6 +41,9 @@ pub enum ActorCommand {
     Pause,
     Resume,
     Recheck,
+    Hydrate {
+        reply: oneshot::Sender<TorrentHydration>,
+    },
     CanAcceptInbound {
         addr: SocketAddr,
         peer_id: Option<PeerId>,
@@ -59,6 +63,7 @@ pub struct TorrentActorArgs {
     pub config: EngineConfig,
     pub peer_id: PeerId,
     pub listen_port: u16,
+    pub event_tx: broadcast::Sender<EngineEvent>,
 }
 
 pub struct TorrentActor {
@@ -73,7 +78,9 @@ pub struct TorrentActor {
     loaded_from_disk: bool,
     cmd_rx: mpsc::Receiver<ActorCommand>,
     snapshot_tx: watch::Sender<TorrentSnapshot>,
+    event_tx: broadcast::Sender<EngineEvent>,
     files_snapshot: Arc<[FileSnapshot]>,
+    hydration_files: Arc<[HydrationFile]>,
 
     status: TorrentStatus,
     swarm: Swarm,
@@ -96,6 +103,7 @@ impl TorrentActor {
     ) {
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let files_snapshot = build_files_snapshot(&args.layout);
+        let hydration_files = build_hydration_files(&args.layout);
         let initial_snap = Self::build_snapshot_from(
             &args.info,
             files_snapshot.clone(),
@@ -106,7 +114,13 @@ impl TorrentActor {
             0,
         );
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snap);
-        let actor = Self::new(args, cmd_rx, snapshot_tx, files_snapshot);
+        let actor = Self::new(
+            args,
+            cmd_rx,
+            snapshot_tx,
+            files_snapshot,
+            hydration_files,
+        );
         let handle = tokio::spawn(actor.run());
         (cmd_tx, snapshot_rx, handle)
     }
@@ -116,6 +130,7 @@ impl TorrentActor {
         cmd_rx: mpsc::Receiver<ActorCommand>,
         snapshot_tx: watch::Sender<TorrentSnapshot>,
         files_snapshot: Arc<[FileSnapshot]>,
+        hydration_files: Arc<[HydrationFile]>,
     ) -> Self {
         let num_pieces = args.info.num_pieces();
         let now = Instant::now();
@@ -133,7 +148,9 @@ impl TorrentActor {
             loaded_from_disk: args.loaded_from_disk,
             cmd_rx,
             snapshot_tx,
+            event_tx: args.event_tx,
             files_snapshot,
+            hydration_files,
             status: TorrentStatus::Checking,
             recheck_tasks: JoinSet::new(),
             post_recheck: PostRecheck::Pause,
@@ -150,6 +167,41 @@ impl TorrentActor {
         )
     }
 
+    pub(super) fn set_status(&mut self, next: TorrentStatus) {
+        if self.status != next {
+            self.status = next.clone();
+            if self.event_tx.receiver_count() > 0 {
+                let _ = self.event_tx.send(EngineEvent::TorrentStatusChanged {
+                    info_hash: self.info.info_hash,
+                    status: next,
+                });
+            }
+        }
+    }
+
+    pub(super) fn emit_state_synced(&self) {
+        if self.event_tx.receiver_count() == 0 {
+            return;
+        }
+        let (completed, in_flight_pieces, completed_pieces) = {
+            let state =
+                self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let completed = state.bitfield().clone();
+            let in_flight = state.active_in_flight_pieces();
+            let done = u32::try_from(state.completed_pieces())
+                .unwrap_or_else(|_| self.info.num_pieces());
+            drop(state);
+            (completed, in_flight, done)
+        };
+        let _ = self.event_tx.send(EngineEvent::TorrentStateSynced {
+            info_hash: self.info.info_hash,
+            completed,
+            in_flight_pieces,
+            completed_pieces,
+            status: self.status.clone(),
+        });
+    }
+
     pub(super) fn activate_from_state(&mut self) {
         let is_complete = self
             .state
@@ -159,13 +211,13 @@ impl TorrentActor {
         if is_complete {
             self.announced_completed = true;
             if self.config.no_seed {
-                self.status = TorrentStatus::Completed;
+                self.set_status(TorrentStatus::Completed);
             } else {
-                self.status = TorrentStatus::Seeding;
+                self.set_status(TorrentStatus::Seeding);
                 self.start_swarm();
             }
         } else {
-            self.status = TorrentStatus::Downloading;
+            self.set_status(TorrentStatus::Downloading);
             self.start_swarm();
         }
     }
@@ -229,6 +281,18 @@ impl TorrentActor {
             SwarmEvent::Commit(commit_ev) => {
                 self.handle_commit_event(commit_ev).await;
             }
+            SwarmEvent::PieceInFlight {
+                piece_index,
+                active,
+            } => {
+                if self.event_tx.receiver_count() > 0 {
+                    let _ = self.event_tx.send(EngineEvent::PieceInFlight {
+                        info_hash: self.info.info_hash,
+                        piece_index,
+                        active,
+                    });
+                }
+            }
         }
     }
 
@@ -256,6 +320,10 @@ impl TorrentActor {
             }
             Some(ActorCommand::Recheck) => {
                 self.recheck().await;
+                true
+            }
+            Some(ActorCommand::Hydrate { reply }) => {
+                let _ = reply.send(self.build_hydration());
                 true
             }
             Some(ActorCommand::CanAcceptInbound {
@@ -304,8 +372,9 @@ impl TorrentActor {
         } else {
             self.stop_swarm(true).await;
         }
-        self.status = TorrentStatus::Paused;
+        self.set_status(TorrentStatus::Paused);
         self.publish_snapshot();
+        self.emit_state_synced();
     }
 
     fn resume(&mut self) {
@@ -432,13 +501,30 @@ impl TorrentActor {
         match commit_ev {
             Ok(CommitEvent::PieceCommit(idx)) => {
                 self.swarm.broadcast_cancel(idx);
+                if self.event_tx.receiver_count() > 0 {
+                    let completed_pieces = {
+                        let st = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        u32::try_from(st.completed_pieces())
+                            .unwrap_or_else(|_| self.info.num_pieces())
+                    };
+                    let _ = self.event_tx.send(EngineEvent::PieceCommitted {
+                        info_hash: self.info.info_hash,
+                        piece_index: idx,
+                        completed_pieces,
+                    });
+                }
                 self.check_download_completed().await;
             }
             Ok(CommitEvent::FailedCommit) => {
                 warn!(info_hash = %self.info.info_hash, "piece commit failed");
+                self.emit_state_synced();
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 self.check_download_completed().await;
+                self.emit_state_synced();
             }
             Err(broadcast::error::RecvError::Closed) => {
                 self.swarm.clear_commit_rx();
@@ -469,13 +555,14 @@ impl TorrentActor {
         if self.config.no_seed {
             self.announce_event_bounded(TrackerEvent::Completed).await;
             self.stop_swarm(true).await;
-            self.status = TorrentStatus::Completed;
+            self.set_status(TorrentStatus::Completed);
         } else {
             let params =
                 self.build_announce_params(Some(TrackerEvent::Completed));
             self.tracker.spawn_announce(&self.metadata, params, true);
-            self.status = TorrentStatus::Seeding;
+            self.set_status(TorrentStatus::Seeding);
         }
+        self.emit_state_synced();
     }
 
     async fn on_fast_tick(&mut self) {
@@ -513,7 +600,8 @@ impl TorrentActor {
                 "seed ratio reached; stopping seeding"
             );
             self.stop_swarm(true).await;
-            self.status = TorrentStatus::Completed;
+            self.set_status(TorrentStatus::Completed);
+            self.emit_state_synced();
             self.snapshot_dirty = true;
         }
     }
@@ -593,6 +681,21 @@ fn build_files_snapshot(layout: &FileLayout) -> Arc<[FileSnapshot]> {
         .into()
 }
 
+pub(super) fn build_hydration_files(
+    layout: &FileLayout,
+) -> Arc<[HydrationFile]> {
+    layout
+        .files()
+        .iter()
+        .map(|f| HydrationFile {
+            path: f.final_path.clone(),
+            length: f.length,
+            offset: f.offset,
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
@@ -642,6 +745,7 @@ mod tests {
                 },
                 peer_id: PeerId::generate(),
                 listen_port: 0,
+                event_tx: broadcast::channel(16).0,
             });
 
         let _ = cmd_tx.send(ActorCommand::Stop).await;
@@ -704,7 +808,7 @@ mod tests {
             TorrentActorArgs {
                 metadata: Arc::new(Metadata::fake()),
                 info: norm,
-                layout,
+                layout: layout.clone(),
                 initial_state: state,
                 loaded_from_disk: false,
                 config: EngineConfig {
@@ -718,10 +822,12 @@ mod tests {
                 },
                 peer_id: PeerId::generate(),
                 listen_port: 0,
+                event_tx: broadcast::channel(16).0,
             },
             cmd_rx,
             snapshot_tx,
             files_snapshot,
+            build_hydration_files(&layout),
         );
         actor.status = TorrentStatus::Downloading;
         actor.snapshot_dirty = false;

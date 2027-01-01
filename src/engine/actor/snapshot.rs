@@ -3,6 +3,7 @@ use std::sync::{Arc, PoisonError};
 use crate::{
     engine::{
         actor::TorrentActor,
+        event::{HydrationFile, TorrentHydration},
         snapshot::{
             FileSnapshot, PeerSnapshot, PieceVisualState, TorrentSnapshot,
             TorrentStatus,
@@ -29,6 +30,56 @@ impl TorrentActor {
         drop(state);
         self.snapshot_dirty = false;
         let _ = self.snapshot_tx.send(snap);
+    }
+
+    pub(super) fn build_hydration(&self) -> TorrentHydration {
+        let metrics = self.swarm.metrics_snapshot();
+        let (base_down, base_up) = self.swarm.lifetime_bytes();
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let hydration = Self::build_hydration_from(
+            &self.info,
+            self.hydration_files.clone(),
+            &state,
+            &self.status,
+            &metrics,
+            base_down,
+            base_up,
+        );
+        drop(state);
+        hydration
+    }
+
+    pub(super) fn build_hydration_from(
+        info: &NormalisedInfo,
+        files: Arc<[HydrationFile]>,
+        state: &State,
+        status: &TorrentStatus,
+        metrics: &[Arc<PeerMetrics>],
+        base_down: u64,
+        base_up: u64,
+    ) -> TorrentHydration {
+        let num_pieces = info.num_pieces();
+        let (peers, down_rate_bps, up_rate_bps, active_down, active_up) =
+            collect_peer_snapshots(metrics);
+
+        TorrentHydration {
+            info_hash: info.info_hash,
+            name: info.name.clone(),
+            total_length: info.total_length,
+            piece_length: info.piece_length,
+            num_pieces,
+            completed_pieces: u32::try_from(state.completed_pieces())
+                .unwrap_or(num_pieces),
+            downloaded_bytes: base_down.saturating_add(active_down),
+            uploaded_bytes: base_up.saturating_add(active_up),
+            down_rate_bps,
+            up_rate_bps,
+            status: status.clone(),
+            completed: state.bitfield().clone(),
+            in_flight_pieces: state.active_in_flight_pieces(),
+            files,
+            peers,
+        }
     }
 
     pub(super) fn build_snapshot_from(
