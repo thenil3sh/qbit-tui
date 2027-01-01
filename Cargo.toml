@@ -16,6 +16,7 @@ strip = "symbols"
 [dependencies]
 anyhow = "1.0.100"
 bendy = { version = "0.6.1", features = ["serde"] }
+bincode-next = "3.1.1"
 bytes = "1.11.0"
 ciborium = "0.2.2"
 clap = { version = "4.5.53", features = ["derive"] }
