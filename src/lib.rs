@@ -18,6 +18,8 @@
 //!   bencoded [`tracker::Response`] parsing.
 //! - [`cache`] — Asynchronous XDG tracker-response cache for offline CLI tools.
 //! - [`cli`] — `clap` command-line flags and [`engine::EngineConfig`] mapping.
+//! - [`ipc`] — Cross-platform two-datagram-socket `bincode-next` IPC for `qbitd`
+//!   and `qbit-tui` (`UnixDatagram` on Unix, `UdpSocket` fallback).
 //!
 //! ## Runtime Topology
 //!
@@ -39,6 +41,8 @@ pub mod cache;
 pub mod cli;
 /// Multi-torrent orchestration engine, actors, and live snapshots.
 pub mod engine;
+/// Cross-platform two-datagram-socket IPC between `qbitd` and `qbit-tui`.
+pub mod ipc;
 /// Peer wire framing, bitfields, choking coordinator, and session runtime.
 pub mod peer;
 /// Torrent metadata, layouts, piece picking, verification, and disk commits.
