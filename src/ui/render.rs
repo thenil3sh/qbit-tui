@@ -20,7 +20,7 @@ use crate::ui::{
 
 impl App {
     fn render_header(&self, area: Rect, buf: &mut Buffer) {
-        let header = Line::from(vec![
+        let mut spans = vec![
             Span::styled(
                 " qbit ",
                 Style::new().fg(Color::Black).bg(Color::Cyan).bold(),
@@ -32,7 +32,22 @@ impl App {
                 format_rate(self.snapshot.total_down_bps),
                 format_rate(self.snapshot.total_up_bps),
             )),
-        ]);
+        ];
+        if let Some(online) = self.daemon_online {
+            spans.push(Span::raw("  |  "));
+            if online {
+                spans.push(Span::styled(
+                    "[daemon: online]",
+                    Style::new().fg(Color::Green).bold(),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    "[daemon: offline]",
+                    Style::new().fg(Color::Red).bold(),
+                ));
+            }
+        }
+        let header = Line::from(spans);
         Paragraph::new(header)
             .block(Block::default().borders(Borders::BOTTOM))
             .render(area, buf);
