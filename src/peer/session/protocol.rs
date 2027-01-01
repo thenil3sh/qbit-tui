@@ -196,6 +196,9 @@ impl Session {
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove_in_flight(piece.index());
             let _ = self.piece_released_tx.send(());
+            if let Some(tx) = &self.in_flight_tx {
+                let _ = tx.try_send((piece.index(), false));
+            }
         }
         self.current_piece_endgame = false;
         Some(piece)
@@ -286,6 +289,9 @@ impl Session {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear_pending_commit(index);
+            if let Some(tx) = &self.in_flight_tx {
+                let _ = tx.try_send((index, false));
+            }
             return Err(err.into());
         }
         Ok(())

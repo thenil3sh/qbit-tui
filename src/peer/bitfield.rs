@@ -259,6 +259,31 @@ impl Bitfield {
         Ok(())
     }
 
+    /// Patches a slice of raw bitfield bytes starting at `byte_offset`, clearing
+    /// any unused trailing bits in the final byte.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidLength`] if `byte_offset + bytes.len() > self.len_bytes()`.
+    pub fn patch_bytes(
+        &mut self,
+        byte_offset: usize,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let Some(end) = byte_offset.checked_add(bytes.len()) else {
+            return Err(Error::InvalidLength {
+                expected: self.len_bytes(),
+                got: usize::MAX,
+            });
+        };
+        let expected = self.len_bytes();
+        let Some(target) = self.bitfield.get_mut(byte_offset..end) else {
+            return Err(Error::InvalidLength { expected, got: end });
+        };
+        target.copy_from_slice(bytes);
+        self.clear_unused_trail_units();
+        Ok(())
+    }
+
     /// Zeroes any unused trailing bits in the final byte of the bitfield.
     pub fn clear_unused_trail_units(&mut self) {
         if self.len == 0 {
@@ -415,5 +440,18 @@ mod tests {
 
         let missing: Vec<u32> = peer.iter_missing_for(&mine).collect();
         assert_eq!(missing, vec![0, 9]);
+    }
+
+    #[test]
+    fn patch_bytes_updates_slice_and_masks_trailing_bits() {
+        let mut bf = Bitfield::new(10);
+        bf.patch_bytes(0, &[0b1010_0000]).unwrap();
+        bf.patch_bytes(1, &[0b1111_1111]).unwrap();
+        assert!(bf.has(0).unwrap());
+        assert!(bf.has(2).unwrap());
+        assert!(bf.has(8).unwrap());
+        assert!(bf.has(9).unwrap());
+        assert_eq!(bf.count_ones(), 4);
+        assert!(bf.patch_bytes(2, &[0x01]).is_err());
     }
 }

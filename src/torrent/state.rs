@@ -213,6 +213,20 @@ impl State {
         self.pending_commit.contains(&piece)
     }
 
+    /// Returns sorted piece indices currently reserved in flight or pending disk commit.
+    #[must_use]
+    pub fn active_in_flight_pieces(&self) -> Vec<u32> {
+        let mut pieces: Vec<u32> = self
+            .in_flight
+            .iter()
+            .chain(self.pending_commit.iter())
+            .copied()
+            .collect();
+        pieces.sort_unstable();
+        pieces.dedup();
+        pieces
+    }
+
     /// Marks `index` complete in the bitfield, clears any in-flight/pending reservation,
     /// and updates `downloaded` whenever the piece transitioned from incomplete to complete.
     ///
