@@ -55,6 +55,8 @@ pub struct CoordinatorHandles {
     pub cmd_rx: mpsc::Receiver<SessionCommand>,
     /// Shared wakeup signal fired when a non-endgame `in_flight` piece is released without committing.
     pub piece_released_tx: watch::Sender<()>,
+    /// Optional channel notified when a non-endgame piece enters (`true`) or leaves (`false`) in-flight reservation.
+    pub in_flight_tx: Option<mpsc::Sender<(u32, bool)>>,
 }
 
 /// Asynchronous peer wire session managing BEP-3 download and upload state.
@@ -77,6 +79,7 @@ pub struct Session {
     pub(crate) bad_piece_strikes: u8,
     pub(crate) piece_released_tx: watch::Sender<()>,
     pub(crate) piece_released_rx: watch::Receiver<()>,
+    pub(crate) in_flight_tx: Option<mpsc::Sender<(u32, bool)>>,
 }
 
 impl Session {
@@ -116,6 +119,7 @@ impl Session {
             bad_piece_strikes: 0,
             piece_released_tx,
             piece_released_rx,
+            in_flight_tx: None,
         }
     }
 
@@ -150,6 +154,7 @@ impl Session {
             bad_piece_strikes: 0,
             piece_released_tx: coord.piece_released_tx,
             piece_released_rx,
+            in_flight_tx: coord.in_flight_tx,
         }
     }
 

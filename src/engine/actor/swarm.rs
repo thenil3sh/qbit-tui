@@ -1,12 +1,13 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use tokio::{
-    sync::{broadcast, watch},
+    sync::{broadcast, mpsc, watch},
     task::{Id as TaskId, JoinError, JoinHandle, JoinSet},
     time::timeout,
 };
@@ -54,6 +55,7 @@ pub(super) enum SwarmEvent {
     Dial(DialOutcome),
     SessionExit(Result<(TaskId, ActiveSessionOutcome), JoinError>),
     Commit(Result<CommitEvent, broadcast::error::RecvError>),
+    PieceInFlight { piece_index: u32, active: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +64,7 @@ pub(super) struct SwarmSessionContext<'a> {
     pub(super) layout: &'a Arc<FileLayout>,
     pub(super) state: &'a Arc<Mutex<State>>,
     pub(super) picker: &'a Arc<Mutex<PiecePicker>>,
+    pub(super) state_dir: Option<&'a PathBuf>,
     pub(super) max_peers: usize,
     pub(super) own_peer_id: PeerId,
 }
@@ -90,6 +93,7 @@ impl CommitterSupervisor {
         info_hash: InfoHash,
         info: &Arc<NormalisedInfo>,
         layout: &Arc<FileLayout>,
+        state_dir: Option<&PathBuf>,
     ) {
         if self.handle.is_some() {
             return;
@@ -100,6 +104,7 @@ impl CommitterSupervisor {
             info.clone(),
             layout.clone(),
         );
+        committer = committer.with_state_dir(state_dir.cloned());
         let rx = committer_client.subscribe();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -147,6 +152,8 @@ pub(super) struct Swarm {
     choker: ChokeCoordinator,
     committer: CommitterSupervisor,
     piece_released_tx: watch::Sender<()>,
+    in_flight_tx: mpsc::Sender<(u32, bool)>,
+    in_flight_rx: mpsc::Receiver<(u32, bool)>,
     dial_tasks: JoinSet<DialOutcome>,
     session_tasks: JoinSet<ActiveSessionOutcome>,
     session_registry: HashMap<TaskId, RegisteredSession>,
@@ -157,11 +164,14 @@ pub(super) struct Swarm {
 impl Swarm {
     pub(super) fn new(max_unchoked: usize) -> Self {
         let (piece_released_tx, _) = watch::channel(());
+        let (in_flight_tx, in_flight_rx) = mpsc::channel(256);
         Self {
             peers: PeerPool::default(),
             choker: ChokeCoordinator::new(max_unchoked),
             committer: CommitterSupervisor::default(),
             piece_released_tx,
+            in_flight_tx,
+            in_flight_rx,
             dial_tasks: JoinSet::new(),
             session_tasks: JoinSet::new(),
             session_registry: HashMap::new(),
@@ -176,6 +186,7 @@ impl Swarm {
             ctx.info.info_hash,
             ctx.info,
             ctx.layout,
+            ctx.state_dir,
         );
         self.replenish_peers(
             ctx.max_peers,
@@ -228,6 +239,9 @@ impl Swarm {
                 }
                 commit_ev = self.committer.recv_event() => {
                     return SwarmEvent::Commit(commit_ev);
+                }
+                Some((piece_index, active)) = self.in_flight_rx.recv() => {
+                    return SwarmEvent::PieceInFlight { piece_index, active };
                 }
             }
         }
@@ -424,6 +438,7 @@ impl Swarm {
                 metrics,
                 cmd_rx,
                 piece_released_tx: self.piece_released_tx.clone(),
+                in_flight_tx: Some(self.in_flight_tx.clone()),
             },
         );
 

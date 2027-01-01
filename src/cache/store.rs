@@ -77,7 +77,11 @@ impl Cache {
     }
 
     fn directory() -> Result<PathBuf> {
-        dirs::cache_dir().ok_or(Error::CacheDirMissing)
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::cache_dir)
+            .ok_or(Error::CacheDirMissing)
     }
 
     async fn load_or_create(&self) -> Result<File> {

@@ -454,6 +454,7 @@ mod tests {
                     metrics,
                     cmd_rx,
                     piece_released_tx: self.piece_released_tx.clone(),
+                    in_flight_tx: None,
                 },
             )
         }

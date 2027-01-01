@@ -1,11 +1,14 @@
 use std::{
-    collections::HashMap, net::SocketAddr, path::Path, sync::Arc,
+    collections::HashMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{MissedTickBehavior, timeout},
 };
@@ -16,11 +19,17 @@ mod actor;
 pub mod config;
 /// Engine-level error types.
 pub mod error;
+/// Push-based domain events and late-attach hydration snapshots.
+pub mod event;
 /// Live telemetry snapshot models.
 pub mod snapshot;
 
 pub use config::EngineConfig;
 pub use error::{Error, Result};
+pub use event::{
+    EngineEvent, EngineHydration, EngineStatsTick, HydrationFile,
+    TorrentHydration, TorrentStatsUpdate,
+};
 pub use snapshot::{
     ClientSnapshot, FileSnapshot, PeerSnapshot, PieceVisualState,
     TorrentSnapshot, TorrentStatus,
@@ -49,6 +58,9 @@ enum EngineCommand {
         info_hash: InfoHash,
         reply: oneshot::Sender<Result<()>>,
     },
+    Hydrate {
+        reply: oneshot::Sender<EngineHydration>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -65,6 +77,7 @@ struct ManagedTorrent {
 pub struct EngineHandle {
     cmd_tx: mpsc::Sender<EngineCommand>,
     snapshot_rx: watch::Receiver<ClientSnapshot>,
+    event_tx: broadcast::Sender<EngineEvent>,
     listen_port: u16,
 }
 
@@ -79,6 +92,25 @@ impl EngineHandle {
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<ClientSnapshot> {
         self.snapshot_rx.clone()
+    }
+
+    /// Subscribes to push-based [`EngineEvent`] updates via a `broadcast` channel.
+    #[must_use]
+    pub fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent> {
+        self.event_tx.subscribe()
+    }
+
+    /// Queries a consistent point-in-time [`EngineHydration`] across all active torrents.
+    ///
+    /// # Errors
+    /// Returns [`Error::Closed`] if the engine runtime has already shut down.
+    pub async fn hydrate(&self) -> Result<EngineHydration> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(EngineCommand::Hydrate { reply })
+            .await
+            .map_err(|_| Error::Closed)?;
+        rx.await.map_err(|_| Error::Closed)
     }
 
     /// Returns a cloned copy of the most recent [`ClientSnapshot`].
@@ -181,6 +213,7 @@ impl Engine {
     pub async fn start(config: EngineConfig) -> Result<EngineHandle> {
         let (v6_listener, v4_listener, listen_port) =
             Self::bind_listeners(config.listen_port).await?;
+        let state_dir = State::default_base_dir().ok();
         info!(listen_port, output_dir = %config.output_dir.display(), "qbit engine listening");
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
@@ -190,15 +223,18 @@ impl Engine {
             total_down_bps: 0,
             total_up_bps: 0,
         });
+        let (event_tx, _) = broadcast::channel(1024);
 
         let runtime = EngineRuntime {
             config,
+            state_dir,
             peer_id: PeerId::generate(),
             listen_port,
             v6_listener,
             v4_listener,
             cmd_rx,
             snapshot_tx,
+            event_tx: event_tx.clone(),
             torrents: HashMap::new(),
             order: Vec::new(),
         };
@@ -207,6 +243,7 @@ impl Engine {
         Ok(EngineHandle {
             cmd_tx,
             snapshot_rx,
+            event_tx,
             listen_port,
         })
     }
@@ -247,12 +284,14 @@ impl Engine {
 
 struct EngineRuntime {
     config: EngineConfig,
+    state_dir: Option<PathBuf>,
     peer_id: PeerId,
     listen_port: u16,
     v6_listener: Option<TcpListener>,
     v4_listener: Option<TcpListener>,
     cmd_rx: mpsc::Receiver<EngineCommand>,
     snapshot_tx: watch::Sender<ClientSnapshot>,
+    event_tx: broadcast::Sender<EngineEvent>,
     torrents: HashMap<InfoHash, ManagedTorrent>,
     order: Vec<InfoHash>,
 }
@@ -328,6 +367,11 @@ impl EngineRuntime {
                 );
                 true
             }
+            Some(EngineCommand::Hydrate { reply }) => {
+                let hydration = self.collect_hydration().await;
+                let _ = reply.send(hydration);
+                true
+            }
             Some(EngineCommand::Shutdown { reply }) => {
                 self.shutdown_all().await;
                 let _ = reply.send(());
@@ -396,7 +440,42 @@ impl EngineRuntime {
         let layout =
             FileLayout::build(&self.config.output_dir, &info)?.atomic();
         let (state, loaded_from_disk) =
-            State::load_status_for_info(&info).await?;
+            State::load_status_for_info_in(self.state_dir.as_deref(), &info)
+                .await?;
+
+        if self.event_tx.receiver_count() > 0 {
+            let files: Arc<[HydrationFile]> = layout
+                .files()
+                .iter()
+                .map(|f| HydrationFile {
+                    path: f.final_path.clone(),
+                    length: f.length,
+                    offset: f.offset,
+                })
+                .collect::<Vec<_>>()
+                .into();
+            let completed_pieces = u32::try_from(state.completed_pieces())
+                .unwrap_or_else(|_| info.num_pieces());
+            let _ = self.event_tx.send(EngineEvent::TorrentAdded(Box::new(
+                TorrentHydration {
+                    info_hash,
+                    name: info.name.clone(),
+                    total_length: info.total_length,
+                    piece_length: info.piece_length,
+                    num_pieces: info.num_pieces(),
+                    completed_pieces,
+                    downloaded_bytes: 0,
+                    uploaded_bytes: 0,
+                    down_rate_bps: 0,
+                    up_rate_bps: 0,
+                    status: TorrentStatus::Checking,
+                    completed: state.bitfield().clone(),
+                    in_flight_pieces: state.active_in_flight_pieces(),
+                    files,
+                    peers: Vec::new(),
+                },
+            )));
+        }
 
         let (cmd_tx, snap_rx, handle) = TorrentActor::spawn(TorrentActorArgs {
             metadata: Arc::new(metadata),
@@ -404,9 +483,11 @@ impl EngineRuntime {
             layout,
             initial_state: state,
             loaded_from_disk,
+            state_dir: self.state_dir.clone(),
             config: self.config.clone(),
             peer_id: self.peer_id,
             listen_port: self.listen_port,
+            event_tx: self.event_tx.clone(),
         });
 
         self.torrents.insert(
@@ -447,6 +528,35 @@ impl EngineRuntime {
         info!("qbit engine shut down cleanly");
     }
 
+    async fn collect_hydration(&mut self) -> EngineHydration {
+        self.prune_exited_actors();
+        let mut receivers = Vec::with_capacity(self.order.len());
+        for hash in &self.order {
+            if let Some(entry) = self.torrents.get(hash) {
+                let (reply, rx) = oneshot::channel();
+                if entry
+                    .cmd_tx
+                    .send(ActorCommand::Hydrate { reply })
+                    .await
+                    .is_ok()
+                {
+                    receivers.push(rx);
+                }
+            }
+        }
+        let mut torrents = Vec::with_capacity(receivers.len());
+        for rx in receivers {
+            if let Ok(Ok(hydration)) = timeout(Duration::from_secs(2), rx).await
+            {
+                torrents.push(hydration);
+            }
+        }
+        EngineHydration {
+            listen_port: self.listen_port,
+            torrents,
+        }
+    }
+
     fn publish_snapshot(&mut self, force: bool) {
         let had_exits = self.prune_exited_actors();
         let any_changed = force
@@ -461,6 +571,30 @@ impl EngineRuntime {
 
         let (torrents, total_down_bps, total_up_bps) =
             self.collect_torrents_snapshot();
+
+        if self.event_tx.receiver_count() > 0 {
+            let stats = torrents
+                .iter()
+                .map(|t| TorrentStatsUpdate {
+                    info_hash: t.info_hash,
+                    status: t.status.clone(),
+                    completed_pieces: t.completed_pieces,
+                    downloaded_bytes: t.downloaded_bytes,
+                    uploaded_bytes: t.uploaded_bytes,
+                    down_rate_bps: t.down_rate_bps,
+                    up_rate_bps: t.up_rate_bps,
+                    peers: t.peers.clone(),
+                })
+                .collect();
+            let _ =
+                self.event_tx.send(EngineEvent::StatsTick(EngineStatsTick {
+                    listen_port: self.listen_port,
+                    total_down_bps,
+                    total_up_bps,
+                    torrents: stats,
+                }));
+        }
+
         let _ = self.snapshot_tx.send(ClientSnapshot {
             listen_port: self.listen_port,
             torrents,
@@ -479,9 +613,15 @@ impl EngineRuntime {
         if exited.is_empty() {
             return false;
         }
+        let has_listeners = self.event_tx.receiver_count() > 0;
         for hash in &exited {
             warn!(%hash, "torrent actor exited unexpectedly; removing");
             self.torrents.remove(hash);
+            if has_listeners {
+                let _ = self
+                    .event_tx
+                    .send(EngineEvent::TorrentRemoved { info_hash: *hash });
+            }
         }
         self.order.retain(|h| !exited.contains(h));
         true

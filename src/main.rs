@@ -2,7 +2,10 @@
 
 mod ui;
 
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use clap::Parser;
 use crossterm::event::EventStream;
@@ -12,6 +15,7 @@ use qbit::{
     engine::{
         ClientSnapshot, Engine, EngineConfig, EngineHandle, TorrentStatus,
     },
+    ipc::{ClientCommand, CommandKind, IpcClient, SendOutcome},
 };
 use ratatui::{DefaultTerminal, widgets::Widget};
 use tokio::{io, signal, time::MissedTickBehavior};
@@ -24,16 +28,20 @@ use crate::ui::{
     app::{App, UiAction},
     format::{format_bytes, format_rate},
     log_layer::{LogBuffer, TuiLogLayer},
+    remote::RemoteState,
 };
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let config = cli.to_engine_config();
 
     if cli.headless {
+        let config = cli.to_engine_config();
         run_headless_mode(&cli, config).await
+    } else if cli.attach {
+        run_attached_mode(&cli).await
     } else {
+        let config = cli.to_engine_config();
         run_tui_mode(&cli, config).await
     }
 }
@@ -83,6 +91,54 @@ async fn run_tui_mode(cli: &Cli, config: EngineConfig) -> anyhow::Result<()> {
     res
 }
 
+fn resolve_client_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+async fn run_attached_mode(cli: &Cli) -> anyhow::Result<()> {
+    let ipc_config = cli.to_ipc_config()?;
+    let logs = LogBuffer::new();
+    init_tui_tracing(logs.clone());
+
+    let mut client = IpcClient::bind(&ipc_config).await?;
+    let hello_sent = matches!(
+        client.send_command(&ClientCommand::Hello).await,
+        Ok(SendOutcome::Sent(_))
+    );
+
+    let mut pending_torrents = Vec::new();
+    for path in &cli.torrents {
+        let abs_path = resolve_client_path(path);
+        if hello_sent {
+            let outcome = client
+                .send_command(&ClientCommand::AddTorrent {
+                    path: abs_path.clone(),
+                })
+                .await;
+            if !matches!(outcome, Ok(SendOutcome::Sent(_))) {
+                pending_torrents.push(abs_path);
+            }
+        } else {
+            pending_torrents.push(abs_path);
+        }
+    }
+
+    let mut app = App::new(logs.clone());
+    app.set_daemon_online(Some(false));
+    let mut terminal = ratatui::init();
+    let res = run_attached_tui(
+        &mut terminal,
+        &mut client,
+        &mut app,
+        &logs,
+        pending_torrents,
+    )
+    .await;
+    ratatui::restore();
+    let _ = client.send_command(&ClientCommand::Bye).await;
+    res
+}
+
 fn init_headless_tracing() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info"));
@@ -114,10 +170,7 @@ async fn shutdown_signal() -> io::Result<()> {
     };
 
     #[cfg(not(unix))]
-    let term = async {
-        std::future::pending::<()>().await;
-        Ok::<(), io::Error>(())
-    };
+    let term = std::future::pending::<io::Result<()>>();
 
     tokio::select! {
         res = ctrl_c => res,
@@ -249,6 +302,147 @@ async fn dispatch_actions(engine: &EngineHandle, app: &mut App) {
                 } else {
                     app.close_add_modal();
                 }
+            }
+        }
+    }
+}
+
+async fn run_attached_tui(
+    terminal: &mut DefaultTerminal,
+    client: &mut IpcClient,
+    app: &mut App,
+    logs: &LogBuffer,
+    mut pending_torrents: Vec<PathBuf>,
+) -> anyhow::Result<()> {
+    let mut event_stream = EventStream::new();
+    let mut remote = RemoteState::default();
+    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut needs_render = true;
+    let mut hello_ticks = 0u64;
+
+    while !app.should_quit {
+        if needs_render {
+            terminal.draw(|f| app.render(f.area(), f.buffer_mut()))?;
+            needs_render = false;
+        }
+
+        tokio::select! {
+            _ = shutdown_signal() => {
+                app.should_quit = true;
+            }
+            maybe_ev = event_stream.next() => {
+                match maybe_ev {
+                    Some(Ok(ev)) => {
+                        app.handle_event(&ev);
+                        dispatch_remote_actions(client, app).await;
+                        needs_render = true;
+                    }
+                    Some(Err(err)) => return Err(err.into()),
+                    None => break,
+                }
+            }
+            ev_res = client.recv_event() => {
+                match ev_res {
+                    Ok(ev) => {
+                        let outcome = remote.apply_event(ev, logs);
+                        app.set_daemon_online(Some(remote.daemon_online));
+                        if !pending_torrents.is_empty() && remote.daemon_online {
+                            for path in std::mem::take(&mut pending_torrents) {
+                                let _ = client
+                                    .send_command(&ClientCommand::AddTorrent { path })
+                                    .await;
+                            }
+                        }
+                        if outcome.snapshot_changed {
+                            app.update_snapshot(remote.to_client_snapshot());
+                        }
+                        if let Some((cmd, ok, msg)) = outcome.feedback {
+                            apply_command_feedback(app, cmd, ok, msg);
+                        }
+                        needs_render = true;
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed decoding daemon IPC event");
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                let expired = remote
+                    .last_seen
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(7));
+                if expired {
+                    if remote.daemon_online {
+                        remote.daemon_online = false;
+                        app.set_daemon_online(Some(false));
+                        app.clear_live_rates();
+                    }
+                    hello_ticks = hello_ticks.saturating_add(1);
+                    let retry_every = if remote.last_seen.is_none() { 2 } else { 6 };
+                    if hello_ticks.is_multiple_of(retry_every) {
+                        let _ = client.send_command(&ClientCommand::Hello).await;
+                    }
+                }
+                needs_render = true;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn dispatch_remote_actions(client: &IpcClient, app: &mut App) {
+    for action in app.take_actions() {
+        let cmd = match action {
+            UiAction::TogglePause {
+                info_hash,
+                is_paused,
+            } => {
+                if is_paused {
+                    ClientCommand::Resume {
+                        info_hash: *info_hash,
+                    }
+                } else {
+                    ClientCommand::Pause {
+                        info_hash: *info_hash,
+                    }
+                }
+            }
+            UiAction::Recheck(info_hash) => ClientCommand::Recheck {
+                info_hash: *info_hash,
+            },
+            UiAction::AddTorrent(path) => ClientCommand::AddTorrent {
+                path: resolve_client_path(&path),
+            },
+        };
+        if let Err(err) = client.send_command(&cmd).await {
+            warn!(error = %err, "failed sending IPC command to qbitd");
+        }
+    }
+}
+
+fn apply_command_feedback(
+    app: &mut App,
+    command: CommandKind,
+    ok: bool,
+    message: Option<String>,
+) {
+    match command {
+        CommandKind::AddTorrent => {
+            if ok {
+                app.close_add_modal();
+            } else {
+                app.set_add_error(
+                    message.unwrap_or_else(|| "Failed to add torrent".into()),
+                );
+            }
+        }
+        CommandKind::Pause
+        | CommandKind::Resume
+        | CommandKind::Recheck
+        | CommandKind::Shutdown => {
+            if !ok && let Some(msg) = message {
+                warn!(error = %msg, ?command, "daemon command failed");
             }
         }
     }

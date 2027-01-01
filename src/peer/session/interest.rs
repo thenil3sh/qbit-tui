@@ -24,6 +24,9 @@ impl Session {
             state.add_in_flight(piece);
         }
         drop(state);
+        if !is_endgame && let Some(tx) = &self.in_flight_tx {
+            let _ = tx.try_send((piece, true));
+        }
         Some((piece, is_endgame))
     }
 

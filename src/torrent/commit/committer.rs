@@ -54,6 +54,7 @@ pub struct Committer {
     pub(in crate::torrent::commit) info: Arc<NormalisedInfo>,
     broadcast: broadcast::Sender<commit::Event>,
     file_layout: Arc<FileLayout>,
+    state_dir: Option<PathBuf>,
     open_files: HashMap<PathBuf, fs::File>,
 }
 
@@ -103,9 +104,17 @@ impl Committer {
             info,
             broadcast,
             file_layout,
+            state_dir: None,
             open_files: HashMap::new(),
         };
         (committer, handle)
+    }
+
+    /// Overrides the base directory used for persisting `state.cbor`.
+    #[must_use]
+    pub fn with_state_dir(mut self, state_dir: Option<PathBuf>) -> Self {
+        self.state_dir = state_dir;
+        self
     }
 
     /// Allocates `.qbit.part` storage files for any files not yet finalized.
@@ -192,14 +201,36 @@ impl Committer {
             state.mark_piece_complete(index)?;
             let bytes = state.to_bytes()?;
             let complete = state.is_complete();
+            if complete {
+                state.set_finalizing(true);
+            }
             drop(state);
             (bytes, complete)
         };
 
-        torrent::State::save_bytes(&self.info_hash, &bytes).await?;
+        let save_res = torrent::State::save_bytes_in(
+            self.state_dir.as_deref(),
+            &self.info_hash,
+            &bytes,
+        )
+        .await;
+        if let Err(err) = save_res {
+            if is_complete {
+                self.state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set_finalizing(false);
+            }
+            return Err(err.into());
+        }
 
         if is_complete {
-            self.finalize_files().await?;
+            let fin_res = self.finalize_files().await;
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .set_finalizing(false);
+            fin_res?;
         }
         Ok(is_complete)
     }

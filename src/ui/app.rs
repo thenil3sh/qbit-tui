@@ -60,6 +60,7 @@ pub struct App {
     pub show_help: bool,
     pub add_modal: Option<AddTorrentModal>,
     pub should_quit: bool,
+    pub daemon_online: Option<bool>,
     pub logs: LogBuffer,
     actions: VecDeque<UiAction>,
 }
@@ -82,8 +83,22 @@ impl App {
             show_help: false,
             add_modal: None,
             should_quit: false,
+            daemon_online: None,
             logs,
             actions: VecDeque::new(),
+        }
+    }
+
+    pub const fn set_daemon_online(&mut self, online: Option<bool>) {
+        self.daemon_online = online;
+    }
+
+    pub fn clear_live_rates(&mut self) {
+        self.snapshot.total_down_bps = 0;
+        self.snapshot.total_up_bps = 0;
+        for t in &mut self.snapshot.torrents {
+            t.down_rate_bps = 0;
+            t.up_rate_bps = 0;
         }
     }
 
@@ -455,5 +470,30 @@ mod tests {
         app.render(log_buf.area, &mut log_buf);
         let log_text = buffer_text(&log_buf);
         assert!(log_text.contains("listening on 6881"));
+    }
+
+    #[test]
+    fn daemon_status_badge_renders_online_and_offline_and_clears_stale_rates() {
+        let mut app = App::default();
+        app.update_snapshot(ClientSnapshot {
+            listen_port: 6881,
+            total_down_bps: 1024 * 1024,
+            total_up_bps: 512 * 1024,
+            torrents: vec![sample_torrent("ubuntu.iso", 0x12)],
+        });
+        app.set_daemon_online(Some(true));
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 14));
+        app.render(buf.area, &mut buf);
+        assert!(buffer_text(&buf).contains("[daemon: online]"));
+
+        app.set_daemon_online(Some(false));
+        app.clear_live_rates();
+        assert_eq!(app.snapshot.total_down_bps, 0);
+        assert_eq!(app.snapshot.torrents[0].down_rate_bps, 0);
+
+        let mut buf2 = Buffer::empty(Rect::new(0, 0, 100, 14));
+        app.render(buf2.area, &mut buf2);
+        assert!(buffer_text(&buf2).contains("[daemon: offline]"));
     }
 }
