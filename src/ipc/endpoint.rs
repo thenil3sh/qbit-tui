@@ -127,6 +127,7 @@ impl IpcConfig {
     /// - Unix: `$XDG_RUNTIME_DIR/qbitd.sock` & `$XDG_RUNTIME_DIR/qbit-ui.sock` (fallback `/tmp/...`)
     /// - Non-Unix: `127.0.0.1:24701` & `127.0.0.1:24702`
     #[must_use]
+    #[cfg_attr(not(unix), expect(clippy::missing_const_for_fn))]
     pub fn default_for_platform() -> Self {
         #[cfg(unix)]
         {

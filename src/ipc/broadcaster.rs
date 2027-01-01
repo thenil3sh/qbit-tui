@@ -77,6 +77,11 @@ impl Broadcaster {
         self.attached_flag.store(attached, Ordering::Release);
     }
 
+    /// Drains any stale asynchronous UDP disconnect errors queued prior to re-attaching.
+    pub async fn clear_pending_errors(&self) {
+        self.sender.clear_pending_errors().await;
+    }
+
     /// Returns the total number of `bincode-next` event serializations performed.
     #[must_use]
     pub const fn encode_count(&self) -> u64 {

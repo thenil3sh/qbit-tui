@@ -345,6 +345,7 @@ impl IpcDaemon {
     async fn handle_command(&mut self, cmd: ClientCommand) -> bool {
         match cmd {
             ClientCommand::Hello => {
+                self.broadcaster.clear_pending_errors().await;
                 self.broadcaster.set_attached(true);
                 self.send_hydration().await;
                 true

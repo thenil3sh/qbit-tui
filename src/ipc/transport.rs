@@ -166,6 +166,18 @@ impl DatagramSender {
         &self.target
     }
 
+    /// Drains queued asynchronous UDP ICMP errors so a newly re-attached peer
+    /// is not detached by stale errors from an earlier socket instance.
+    pub async fn clear_pending_errors(&self) {
+        if let SenderInner::Udp(socket) = &self.inner {
+            for _ in 0..8 {
+                if !probe_udp_disconnect(socket).await {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Sends `bytes` to the configured target endpoint, classifying disconnected-peer
     /// errors (`ENOENT`, `ECONNREFUSED`, `ECONNRESET`) into [`SendOutcome::Disconnected`].
     ///
@@ -177,7 +189,14 @@ impl DatagramSender {
             SenderInner::Unix { socket, target } => {
                 socket.send_to(bytes, target).await
             }
-            SenderInner::Udp(socket) => socket.send(bytes).await,
+            SenderInner::Udp(socket) => {
+                // On Winsock2, UDP ICMP Port Unreachable surfaces as WSAECONNRESET
+                // on `recv` rather than `send`; poll non-blockingly before sending.
+                if probe_udp_disconnect(socket).await {
+                    return Ok(SendOutcome::Disconnected);
+                }
+                socket.send(bytes).await
+            }
         };
 
         match io_res {
@@ -191,6 +210,22 @@ impl DatagramSender {
             Err(err) => Err(err.into()),
         }
     }
+}
+
+async fn probe_udp_disconnect(socket: &UdpSocket) -> bool {
+    let mut scratch = [0u8; 1];
+    let mut recv_fut = std::pin::pin!(socket.recv(&mut scratch));
+    std::future::poll_fn(|cx| {
+        match std::future::Future::poll(recv_fut.as_mut(), cx) {
+            std::task::Poll::Ready(Err(err)) => {
+                std::task::Poll::Ready(is_disconnected_kind(err.kind()))
+            }
+            std::task::Poll::Ready(Ok(_)) | std::task::Poll::Pending => {
+                std::task::Poll::Ready(false)
+            }
+        }
+    })
+    .await
 }
 
 const fn is_disconnected_kind(kind: io::ErrorKind) -> bool {

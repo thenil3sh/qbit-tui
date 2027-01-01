@@ -4,19 +4,17 @@ use std::{env, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use serial_test::serial;
 use sha1::{Digest, Sha1};
 use tempfile::TempDir;
+use tokio::{fs, sync::watch, time::timeout};
+#[cfg(unix)]
 use tokio::{
-    fs,
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::watch,
-    time::timeout,
 };
 
 use super::*;
-use crate::{
-    engine::{Engine, EngineConfig},
-    torrent::Metadata,
-};
+use crate::engine::{Engine, EngineConfig};
+#[cfg(unix)]
+use crate::torrent::Metadata;
 
 fn build_single_torrent_bytes(
     announce: &str,
@@ -602,6 +600,7 @@ async fn daemon_skips_serialization_completely_while_detached_during_download()
     }
 }
 
+#[cfg(unix)]
 async fn start_local_compact_tracker(
     peer_port: u16,
 ) -> (u16, tokio::task::JoinHandle<()>) {
