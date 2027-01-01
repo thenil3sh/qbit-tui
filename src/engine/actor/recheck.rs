@@ -97,7 +97,12 @@ impl TorrentActor {
         self.announced_completed = complete;
 
         if let Ok(bytes) = bytes_res {
-            let _ = State::save_bytes(&self.info.info_hash, &bytes).await;
+            let _ = State::save_bytes_in(
+                self.state_dir.as_deref(),
+                &self.info.info_hash,
+                &bytes,
+            )
+            .await;
         }
         info!(
             info_hash = %self.info.info_hash,

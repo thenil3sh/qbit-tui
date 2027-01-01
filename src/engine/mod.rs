@@ -1,5 +1,8 @@
 use std::{
-    collections::HashMap, net::SocketAddr, path::Path, sync::Arc,
+    collections::HashMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -210,6 +213,7 @@ impl Engine {
     pub async fn start(config: EngineConfig) -> Result<EngineHandle> {
         let (v6_listener, v4_listener, listen_port) =
             Self::bind_listeners(config.listen_port).await?;
+        let state_dir = State::default_base_dir().ok();
         info!(listen_port, output_dir = %config.output_dir.display(), "qbit engine listening");
 
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
@@ -223,6 +227,7 @@ impl Engine {
 
         let runtime = EngineRuntime {
             config,
+            state_dir,
             peer_id: PeerId::generate(),
             listen_port,
             v6_listener,
@@ -279,6 +284,7 @@ impl Engine {
 
 struct EngineRuntime {
     config: EngineConfig,
+    state_dir: Option<PathBuf>,
     peer_id: PeerId,
     listen_port: u16,
     v6_listener: Option<TcpListener>,
@@ -434,7 +440,8 @@ impl EngineRuntime {
         let layout =
             FileLayout::build(&self.config.output_dir, &info)?.atomic();
         let (state, loaded_from_disk) =
-            State::load_status_for_info(&info).await?;
+            State::load_status_for_info_in(self.state_dir.as_deref(), &info)
+                .await?;
 
         if self.event_tx.receiver_count() > 0 {
             let files: Arc<[HydrationFile]> = layout
@@ -476,6 +483,7 @@ impl EngineRuntime {
             layout,
             initial_state: state,
             loaded_from_disk,
+            state_dir: self.state_dir.clone(),
             config: self.config.clone(),
             peer_id: self.peer_id,
             listen_port: self.listen_port,

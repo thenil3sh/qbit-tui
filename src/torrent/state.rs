@@ -1,4 +1,9 @@
-use std::{collections::HashSet, ffi::OsString, io, path::PathBuf};
+use std::{
+    collections::HashSet,
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -22,6 +27,8 @@ pub struct State {
     in_flight: HashSet<u32>,
     #[serde(skip)]
     pending_commit: HashSet<u32>,
+    #[serde(skip)]
+    finalizing: bool,
     num_pieces: u32,
 }
 
@@ -60,7 +67,34 @@ impl State {
     pub async fn load_status_for_info(
         info: &NormalisedInfo,
     ) -> torrent::Result<(Self, bool)> {
-        match Self::try_load_by_hash(&info.info_hash, info.num_pieces()).await {
+        let base = Self::default_base_dir().ok();
+        Self::load_status_for_info_in(base.as_deref(), info).await
+    }
+
+    /// Loads persisted download state for `info` using `base_dir` if provided,
+    /// falling back to [`Self::default_base_dir`].
+    ///
+    /// # Errors
+    /// Returns [`torrent::Error`] if state construction fails.
+    pub async fn load_status_for_info_in(
+        base_dir: Option<&Path>,
+        info: &NormalisedInfo,
+    ) -> torrent::Result<(Self, bool)> {
+        let load_res = match base_dir {
+            Some(dir) => {
+                let path = Self::path_in(dir, &info.info_hash);
+                Self::try_load_from_path(
+                    &path,
+                    &info.info_hash,
+                    info.num_pieces(),
+                )
+                .await
+            }
+            None => {
+                Self::try_load_by_hash(&info.info_hash, info.num_pieces()).await
+            }
+        };
+        match load_res {
             Ok(state) => Ok((state, true)),
             Err(err) => {
                 warn!(info_hash = %info.info_hash, error = %err, "loading persisted state failed; starting fresh");
@@ -74,6 +108,14 @@ impl State {
         expected_pieces: u32,
     ) -> io::Result<Self> {
         let path = Self::path(info_hash)?;
+        Self::try_load_from_path(&path, info_hash, expected_pieces).await
+    }
+
+    async fn try_load_from_path(
+        path: &Path,
+        info_hash: &InfoHash,
+        expected_pieces: u32,
+    ) -> io::Result<Self> {
         let mut file = File::open(path).await?;
         let mut state = Self::from_file(&mut file).await?;
         let expected_len = usize::try_from(expected_pieces).map_err(|_| {
@@ -129,6 +171,27 @@ impl State {
         bytes: &[u8],
     ) -> io::Result<()> {
         let path = Self::path(info_hash)?;
+        Self::save_bytes_to_path(&path, bytes).await
+    }
+
+    /// Atomically persists serialized state bytes using `base_dir` if provided,
+    /// falling back to [`Self::default_base_dir`].
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] if directory creation, temporary file writing, or renaming fails.
+    pub async fn save_bytes_in(
+        base_dir: Option<&Path>,
+        info_hash: &InfoHash,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let path = match base_dir {
+            Some(dir) => Self::path_in(dir, info_hash),
+            None => Self::path(info_hash)?,
+        };
+        Self::save_bytes_to_path(&path, bytes).await
+    }
+
+    async fn save_bytes_to_path(path: &Path, bytes: &[u8]) -> io::Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -143,7 +206,7 @@ impl State {
             let _ = fs::remove_file(&tmp).await;
             return Err(err);
         }
-        if let Err(err) = fs::rename(&tmp, &path).await {
+        if let Err(err) = fs::rename(&tmp, path).await {
             let _ = fs::remove_file(&tmp).await;
             return Err(err);
         }
@@ -160,8 +223,20 @@ impl State {
         Self::save_bytes(&self.info_hash, &bytes).await
     }
 
-    fn path(info_hash: &InfoHash) -> io::Result<PathBuf> {
-        let base = dirs::state_dir()
+    /// Resolves the default platform base directory for `qbit` state persistence.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::NotFound`] if no suitable state/data directory can be resolved.
+    pub fn default_base_dir() -> io::Result<PathBuf> {
+        std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::state_dir)
+            .or_else(|| {
+                std::env::var_os("XDG_DATA_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
             .or_else(dirs::data_local_dir)
             .or_else(dirs::data_dir)
             .ok_or_else(|| {
@@ -169,11 +244,25 @@ impl State {
                     io::ErrorKind::NotFound,
                     "state directory not found",
                 )
-            })?;
-        Ok(base
-            .join("qbit")
+            })
+    }
+
+    fn path_in(base: &Path, info_hash: &InfoHash) -> PathBuf {
+        base.join("qbit")
             .join(info_hash.to_string())
-            .join("state.cbor"))
+            .join("state.cbor")
+    }
+
+    fn path(info_hash: &InfoHash) -> io::Result<PathBuf> {
+        Self::default_base_dir().map(|base| Self::path_in(&base, info_hash))
+    }
+
+    pub(crate) const fn is_finalizing(&self) -> bool {
+        self.finalizing
+    }
+
+    pub(crate) const fn set_finalizing(&mut self, finalizing: bool) {
+        self.finalizing = finalizing;
     }
 
     pub(crate) fn clear_in_flight(&mut self) {
@@ -319,6 +408,7 @@ impl TryFrom<&NormalisedInfo> for State {
             info_hash: info.info_hash,
             in_flight: HashSet::new(),
             pending_commit: HashSet::new(),
+            finalizing: false,
             num_pieces,
         })
     }

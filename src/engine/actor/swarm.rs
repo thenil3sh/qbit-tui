@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -63,6 +64,7 @@ pub(super) struct SwarmSessionContext<'a> {
     pub(super) layout: &'a Arc<FileLayout>,
     pub(super) state: &'a Arc<Mutex<State>>,
     pub(super) picker: &'a Arc<Mutex<PiecePicker>>,
+    pub(super) state_dir: Option<&'a PathBuf>,
     pub(super) max_peers: usize,
     pub(super) own_peer_id: PeerId,
 }
@@ -91,6 +93,7 @@ impl CommitterSupervisor {
         info_hash: InfoHash,
         info: &Arc<NormalisedInfo>,
         layout: &Arc<FileLayout>,
+        state_dir: Option<&PathBuf>,
     ) {
         if self.handle.is_some() {
             return;
@@ -101,6 +104,7 @@ impl CommitterSupervisor {
             info.clone(),
             layout.clone(),
         );
+        committer = committer.with_state_dir(state_dir.cloned());
         let rx = committer_client.subscribe();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -182,6 +186,7 @@ impl Swarm {
             ctx.info.info_hash,
             ctx.info,
             ctx.layout,
+            ctx.state_dir,
         );
         self.replenish_peers(
             ctx.max_peers,

@@ -6,6 +6,7 @@ mod tracker;
 
 use std::{
     net::SocketAddr,
+    path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -60,6 +61,7 @@ pub struct TorrentActorArgs {
     pub layout: Arc<FileLayout>,
     pub initial_state: State,
     pub loaded_from_disk: bool,
+    pub state_dir: Option<PathBuf>,
     pub config: EngineConfig,
     pub peer_id: PeerId,
     pub listen_port: u16,
@@ -76,6 +78,7 @@ pub struct TorrentActor {
     peer_id: PeerId,
     listen_port: u16,
     loaded_from_disk: bool,
+    state_dir: Option<PathBuf>,
     cmd_rx: mpsc::Receiver<ActorCommand>,
     snapshot_tx: watch::Sender<TorrentSnapshot>,
     event_tx: broadcast::Sender<EngineEvent>,
@@ -146,6 +149,7 @@ impl TorrentActor {
             peer_id: args.peer_id,
             listen_port: args.listen_port,
             loaded_from_disk: args.loaded_from_disk,
+            state_dir: args.state_dir,
             cmd_rx,
             snapshot_tx,
             event_tx: args.event_tx,
@@ -267,6 +271,7 @@ impl TorrentActor {
                     layout: &self.layout,
                     state: &self.state,
                     picker: &self.picker,
+                    state_dir: self.state_dir.as_ref(),
                     max_peers: self.config.max_peers,
                     own_peer_id: self.peer_id,
                 };
@@ -342,6 +347,7 @@ impl TorrentActor {
                         layout: &self.layout,
                         state: &self.state,
                         picker: &self.picker,
+                        state_dir: self.state_dir.as_ref(),
                         max_peers: self.config.max_peers,
                         own_peer_id: self.peer_id,
                     };
@@ -407,6 +413,7 @@ impl TorrentActor {
             layout: &self.layout,
             state: &self.state,
             picker: &self.picker,
+            state_dir: self.state_dir.as_ref(),
             max_peers: self.config.max_peers,
             own_peer_id: self.peer_id,
         };
@@ -447,8 +454,12 @@ impl TorrentActor {
         };
         match bytes_res {
             Ok(bytes) => {
-                if let Err(err) =
-                    State::save_bytes(&self.info.info_hash, &bytes).await
+                if let Err(err) = State::save_bytes_in(
+                    self.state_dir.as_deref(),
+                    &self.info.info_hash,
+                    &bytes,
+                )
+                .await
                 {
                     warn!(
                         info_hash = %self.info.info_hash,
@@ -533,11 +544,11 @@ impl TorrentActor {
     }
 
     async fn check_download_completed(&mut self) {
-        let complete = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_complete();
+        let complete = {
+            let guard =
+                self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.is_complete() && !guard.is_finalizing()
+        };
         self.snapshot_dirty = true;
         if complete && !self.announced_completed {
             self.on_download_completed().await;
@@ -734,6 +745,7 @@ mod tests {
                 layout,
                 initial_state: state,
                 loaded_from_disk: false,
+                state_dir: None,
                 config: EngineConfig {
                     output_dir: out_dir.path().to_path_buf(),
                     listen_port: 0,
@@ -811,6 +823,7 @@ mod tests {
                 layout: layout.clone(),
                 initial_state: state,
                 loaded_from_disk: false,
+                state_dir: None,
                 config: EngineConfig {
                     output_dir: out_dir.to_path_buf(),
                     listen_port: 0,
@@ -988,6 +1001,7 @@ mod tests {
             layout: &actor.layout,
             state: &actor.state,
             picker: &actor.picker,
+            state_dir: actor.state_dir.as_ref(),
             max_peers: actor.config.max_peers,
             own_peer_id: actor.peer_id,
         };
